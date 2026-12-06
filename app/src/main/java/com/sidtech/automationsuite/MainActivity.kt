@@ -6,6 +6,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.SystemClock
+import android.view.View
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.core.content.ContextCompat
 import android.graphics.Bitmap
 import android.os.Bundle
 import android.view.WindowManager
@@ -111,9 +116,51 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /* ---------------- fingerprint / device-credential lock ---------------- */
+    private var unlocked = false
+    private var prompting = false
+    private var stopTime = 0L
+    private val LOCK_AFTER_MS = 15_000L
+
+    private val authenticators =
+        BiometricManager.Authenticators.BIOMETRIC_WEAK or BiometricManager.Authenticators.DEVICE_CREDENTIAL
+
+    override fun onStop() {
+        super.onStop()
+        stopTime = SystemClock.elapsedRealtime()
+    }
+
     override fun onResume() {
         super.onResume()
+        val content = findViewById<View>(android.R.id.content)
+        val canLock = BiometricManager.from(this).canAuthenticate(authenticators) ==
+            BiometricManager.BIOMETRIC_SUCCESS
+        if (!canLock) { content.visibility = View.VISIBLE; unlocked = true }   // no lock set on phone
+        else {
+            if (unlocked && stopTime > 0 && SystemClock.elapsedRealtime() - stopTime > LOCK_AFTER_MS) unlocked = false
+            if (!unlocked) { content.visibility = View.INVISIBLE; authenticate(content) }
+            else content.visibility = View.VISIBLE
+        }
         UpdateManager.resumePendingInstall(this)
+    }
+
+    private fun authenticate(content: View) {
+        if (prompting) return
+        prompting = true
+        val prompt = BiometricPrompt(this, ContextCompat.getMainExecutor(this),
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    prompting = false; unlocked = true; content.visibility = View.VISIBLE
+                }
+                override fun onAuthenticationError(code: Int, msg: CharSequence) {
+                    prompting = false; finish()
+                }
+            })
+        prompt.authenticate(BiometricPrompt.PromptInfo.Builder()
+            .setTitle("Automation Suite")
+            .setSubtitle("फ़िंगरप्रिंट या स्क्रीन लॉक से खोलें")
+            .setAllowedAuthenticators(authenticators)
+            .build())
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
