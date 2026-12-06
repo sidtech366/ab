@@ -8,7 +8,8 @@
 
 ## APK कैसे मिलेगा
 1. `main` पर कोई भी बदलाव पुश करें (या Actions → *Build APK* → *Run workflow*)।
-2. Actions टैब में रन पूरा होने पर नीचे **Artifacts → app-debug** डाउनलोड करें (zip के अंदर `app-debug.apk`)।
+2. सीधा डाउनलोड लिंक (हर बिल्ड पर अपडेट होता है):
+   https://github.com/sidtech366/ab/releases/latest/download/AutomationSuite.apk
 
 ## स्ट्रक्चर
 ```
