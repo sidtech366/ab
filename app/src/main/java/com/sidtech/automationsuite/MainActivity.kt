@@ -1,7 +1,11 @@
 package com.sidtech.automationsuite
 
 import android.annotation.SuppressLint
+import android.Manifest
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.graphics.Bitmap
 import android.os.Bundle
 import android.view.WindowManager
@@ -90,6 +94,26 @@ class MainActivity : AppCompatActivity() {
         } else {
             webView.loadUrl(prefs().getString(KEY_URL, DEMO_URL) ?: DEMO_URL)
         }
+
+        // Auto-update: ask for notification permission (Android 13+), schedule background checks, check now.
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+        }
+        UpdateManager.schedule(this)
+        UpdateManager.checkOnLaunch(this, intent.getBooleanExtra(UpdateManager.EXTRA_DO_UPDATE, false))
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.getBooleanExtra(UpdateManager.EXTRA_DO_UPDATE, false)) {
+            UpdateManager.checkOnLaunch(this, true)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        UpdateManager.resumePendingInstall(this)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
