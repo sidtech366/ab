@@ -1,12 +1,11 @@
 /*
- * VIP Auto Bot – Live DOM Scraper, Auto-Clicker & Strategy Overlay
+ * VIP Auto Bot – Live DOM Scraper, Passive Prediction Tracker & Auto-Clicker
  * Modules: Config, Store, LiveSource, AutoClicker, Strategies, Engine, Calc, UI
  * Public API: window.ASOverlay.{togglePanel, start, stop, betOnce}
  */
 (function () {
   'use strict';
 
-  // Re-injection guard (SPA route changes / repeated onPageFinished)
   if (window.ASOverlay) {
     if (!document.getElementById('as-root')) window.ASOverlay._remount();
     return;
@@ -14,10 +13,10 @@
 
   /* ============================ Config ============================ */
   const Config = {
-    PAYOUT: 0.96,           // Net profit multiplier on win (1.96x total return)
-    SCAN_MS: 800,           // Live DOM scan interval
-    BET_DELAY_MIN: 1500,    // Random delay min (ms)
-    BET_DELAY_MAX: 6500,    // Random delay max (ms)
+    PAYOUT: 0.96,
+    SCAN_MS: 800,
+    BET_DELAY_MIN: 1500,
+    BET_DELAY_MAX: 6500,
     HISTORY_KEEP: 200,
     LS_SETTINGS: 'as_settings_v2',
     LS_POS: 'as_pos_v1',
@@ -28,13 +27,13 @@
 
   /* ============================ Store ============================= */
   const DEFAULTS = {
-    strategy: 'neural',     // neural | dragon | master | universal
+    strategy: 'neural',
     target: 1000,
     baseStake: 10,
     levels: 10,
-    mult: 2,                // 2 = 2X martingale, 3 = 3X level
+    mult: 2,
     roundSec: 30,
-    realMode: true,         // true = Real DOM Clicks, false = Virtual Sim
+    realMode: true,
     startBalance: 1000,
   };
 
@@ -98,7 +97,6 @@
     },
 
     scrapeTimer() {
-      // Try reading live countdown from game DOM (e.g., 00:14 or split digits)
       const timeEl = document.querySelector('.TimeLeft__C-time, [class*="TimeLeft"], #timer');
       if (timeEl) {
         const digits = (timeEl.innerText || '').replace(/[^\d]/g, '');
@@ -109,7 +107,6 @@
           if (total >= 0 && total <= 300) return total;
         }
       }
-      // Fallback: clock-synced countdown
       const nowSec = Math.floor(Date.now() / 1000);
       return this.roundSec - (nowSec % this.roundSec);
     },
@@ -131,7 +128,6 @@
           });
         }
       }
-      // Sort newest first
       rows.sort((a, b) => {
         try { return BigInt(b.period) > BigInt(a.period) ? 1 : -1; }
         catch (e) { return b.period > a.period ? 1 : -1; }
@@ -161,14 +157,12 @@
         const initialDelay = randMs(Config.BET_DELAY_MIN, Config.BET_DELAY_MAX);
         await sleep(initialDelay);
 
-        // Cancel if bot stopped or period moved on during delay
         if (!Engine.pending || Engine.pending.period !== targetPeriod) return false;
         if (LiveSource.secondsLeft <= 4) {
           UI.toast('समय कम है — बेट स्किप');
           return false;
         }
 
-        // 1. Find & click BIG / SMALL button
         const sel = pickSize === 'B' ? '.Betting__C-foot-b, .bbig' : '.Betting__C-foot-s, .bsm';
         let betBtn = document.querySelector(sel);
         if (!betBtn) {
@@ -190,7 +184,6 @@
         betBtn.click();
         await sleep(randMs(320, 720));
 
-        // 2. Fill stake input (Vue / Vant compatible)
         const inputs = document.querySelectorAll('input.van-stepper__input, input[type="tel"], input[type="number"], input');
         let activeInput = null;
         for (let i = 0; i < inputs.length; i++) {
@@ -213,7 +206,6 @@
 
         await sleep(randMs(320, 720));
 
-        // 3. Click Confirm / Total amount button
         const btns = document.querySelectorAll('.but-amount, .van-button--normal, button, div[class*="confirm"]');
         let confirmBtn = null;
         for (let i = 0; i < btns.length; i++) {
@@ -243,14 +235,12 @@
     7: [2, 4, 6, 8], 8: [4, 5, 6, 7], 9: [1, 2, 3, 5],
   };
 
-  // history: newest-last [{period, num, size:'B'|'S'}]
   const Strategies = {
     neural: {
       name: 'AI Neural Predictor',
       desc: '4-Layer Ensemble (Pattern + Markov + Parity)',
       pick: (h) => {
         if (h.length < 3) return { size: h.length ? h[h.length - 1].size : 'B', conf: 58 };
-        // Look for last-2 pattern match in history
         const t1 = h[h.length - 1].size, t2 = h[h.length - 2].size;
         let bCount = 0, sCount = 0;
         for (let i = 1; i < h.length - 2; i++) {
@@ -265,7 +255,6 @@
           const conf = Math.min(82, Math.round(55 + (Math.abs(bCount - sCount) / total) * 25));
           return { size: winSide, conf };
         }
-        // Fallback: 2-num sum parity
         const sum = (h[h.length - 1].num + h[h.length - 2].num) % 10;
         return { size: sum >= 5 ? 'B' : 'S', conf: 62 };
       },
@@ -307,7 +296,8 @@
     history: [],        // oldest -> newest
     outcomes: [],       // 'W' | 'L' | 'S'
     running: false,
-    pending: null,      // {period, pick, stake, real}
+    pending: null,      // active bet: {period, pick, stake, real}
+    lastPred: null,     // passive prediction tracker: {period, pick}
     level: 0,
     balance: 0,
     pnl: 0,
@@ -380,6 +370,7 @@
       this._refreshPick();
       const pick = this.currentPick;
       this.pending = { period, pick, stake, real: !!this.s.realMode };
+      this.lastPred = { period, pick };
 
       if (this.s.realMode) {
         AutoClicker.placeBet(pick, stake, period);
@@ -391,13 +382,11 @@
     },
 
     _onRows(scrapedNewestFirst) {
-      // Refresh live wallet balance if in REAL mode
       if (this.s.realMode) {
         const liveBal = LiveSource.scrapeBalance();
         if (liveBal !== null) this.balance = liveBal;
       }
 
-      // Sync history oldest -> newest
       const newest = scrapedNewestFirst[0];
       if (!newest) return;
 
@@ -414,7 +403,9 @@
         this.history = this.history.slice(-Config.HISTORY_KEEP);
       }
 
-      // AUTO-RESUME / SETTLEMENT FIX
+      let settledViaBet = false;
+
+      // 1. Settle Active Bet (if any)
       if (this.pending && this._gte(newest.period, this.pending.period)) {
         const matched = scrapedNewestFirst.find(r => r.period === this.pending.period) ||
                         this.history.find(r => r.period === this.pending.period);
@@ -445,19 +436,43 @@
             }
           }
           this._pushOutcome(win ? 'W' : 'L');
+          settledViaBet = true;
         }
-        // Always clear pending so bot never freezes on skipped periods
+        if (this.lastPred && this.lastPred.period === this.pending.period) {
+          this.lastPred = null;
+        }
         this.pending = null;
-      } else if (isNewPeriod && this.lastSettledPeriod && this.running && !this.pending) {
-        this._pushOutcome('S');
       }
 
+      // 2. Settle Passive Prediction (even when Auto-Bet is OFF!)
+      if (!settledViaBet && this.lastPred && this._gte(newest.period, this.lastPred.period)) {
+        const matched = scrapedNewestFirst.find(r => r.period === this.lastPred.period) ||
+                        this.history.find(r => r.period === this.lastPred.period);
+        if (matched) {
+          const win = this.lastPred.pick === matched.size;
+          if (win) this.wins += 1;
+          else this.losses += 1;
+          this._pushOutcome(win ? 'W' : 'L');
+          this.lastBanner = {
+            win,
+            text: `#${shortPer(matched.period)} → ${matched.num} ${matched.size === 'B' ? 'BIG' : 'SMALL'}: ${win ? 'PRED WIN ✓' : 'PRED LOSS ✗'}`,
+          };
+        }
+        this.lastPred = null;
+      }
+
+      // 3. Prepare Prediction for Current Target Period
       if (isNewPeriod) {
         this.lastSettledPeriod = newest.period;
         this._refreshPick();
         if (this.running && this.pnl >= this.s.target) {
           this.stop(`Target ₹${fmt(this.s.target)} पूरा — ऑटो स्टॉप!`);
         }
+      }
+
+      if (LiveSource.targetPeriod && (!this.lastPred || this.lastPred.period !== LiveSource.targetPeriod)) {
+        this._refreshPick();
+        this.lastPred = { period: LiveSource.targetPeriod, pick: this.currentPick };
       }
 
       UI.render();
@@ -479,7 +494,7 @@
 
     resetSession() {
       this.stop();
-      Object.assign(this, { pending: null, level: 0, pnl: 0, wins: 0, losses: 0, outcomes: [], lastBanner: null });
+      Object.assign(this, { pending: null, lastPred: null, level: 0, pnl: 0, wins: 0, losses: 0, outcomes: [], lastBanner: null });
       if (!this.s.realMode) this.balance = Number(this.s.startBalance);
       UI.render();
     },
@@ -491,6 +506,9 @@
       if (!ns.realMode && !this.running) this.balance = Number(ns.startBalance);
       if (this.level >= ns.levels) this.level = 0;
       this._refreshPick();
+      if (LiveSource.targetPeriod) {
+        this.lastPred = { period: LiveSource.targetPeriod, pick: this.currentPick };
+      }
       UI.render();
     },
 
