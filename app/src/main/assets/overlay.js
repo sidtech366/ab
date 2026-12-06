@@ -1,5 +1,5 @@
 /*
- * VIP Auto Bot – Live DOM Scraper, Passive Prediction Tracker & Auto-Clicker
+ * VIP Auto Bot – Live DOM Scraper, Passive Tracker & Dragon 50% Recovery Engine
  * Modules: Config, Store, LiveSource, AutoClicker, Strategies, Engine, Calc, UI
  * Public API: window.ASOverlay.{togglePanel, start, stop, betOnce}
  */
@@ -27,10 +27,10 @@
 
   /* ============================ Store ============================= */
   const DEFAULTS = {
-    strategy: 'neural',
+    strategy: 'dragon',
     target: 1000,
     baseStake: 10,
-    levels: 10,
+    levels: 3,
     mult: 2,
     roundSec: 30,
     realMode: true,
@@ -236,6 +236,11 @@
   };
 
   const Strategies = {
+    dragon: {
+      name: 'Dragon Strategy (Streak AI)',
+      desc: 'Auto-Wait on Max Loss + 50% Streak Recovery',
+      pick: (h) => ({ size: h.length ? h[h.length - 1].size : 'B', conf: 68 }),
+    },
     neural: {
       name: 'AI Neural Predictor',
       desc: '4-Layer Ensemble (Pattern + Markov + Parity)',
@@ -258,11 +263,6 @@
         const sum = (h[h.length - 1].num + h[h.length - 2].num) % 10;
         return { size: sum >= 5 ? 'B' : 'S', conf: 62 };
       },
-    },
-    dragon: {
-      name: 'Dragon Strategy (Streak AI)',
-      desc: 'Consecutive Momentum Run & Trend Following',
-      pick: (h) => ({ size: h.length ? h[h.length - 1].size : 'B', conf: 65 }),
     },
     master: {
       name: 'Master Bot (Alternation AI)',
@@ -308,6 +308,12 @@
     currentConf: 60,
     lastSettledPeriod: null,
 
+    // Dragon Streak Recovery State
+    waitingStreak: false,
+    inRecovery: false,
+    lossPool: 0,
+    recoveryBase: 0,
+
     init() {
       this.balance = Number(this.s.startBalance);
       LiveSource.onTick = (sec, period) => {
@@ -319,12 +325,16 @@
       this._refreshPick();
     },
 
+    activeBaseStake() {
+      return (this.inRecovery && this.recoveryBase > 0) ? this.recoveryBase : Number(this.s.baseStake);
+    },
+
     stake() {
-      return Math.round(this.s.baseStake * Math.pow(this.s.mult, this.level) * 100) / 100;
+      return Math.round(this.activeBaseStake() * Math.pow(this.s.mult, this.level) * 100) / 100;
     },
 
     _refreshPick() {
-      const strat = Strategies[this.s.strategy] || Strategies.neural;
+      const strat = Strategies[this.s.strategy] || Strategies.dragon;
       const res = strat.pick(this.history, LiveSource.targetPeriod);
       this.currentPick = res.size;
       this.currentConf = res.conf;
@@ -355,6 +365,7 @@
 
     _maybeAutoBet(targetPeriod) {
       if (!this.running || !targetPeriod || targetPeriod === '----') return;
+      if (this.waitingStreak) return; // Dragon Strategy: Wait silently until streak appears
       if (this.pending && this.pending.period === targetPeriod) return;
       if (LiveSource.secondsLeft > 7) {
         this._place(targetPeriod);
@@ -392,7 +403,6 @@
 
       const isNewPeriod = !this.lastSettledPeriod || this._gt(newest.period, this.lastSettledPeriod);
 
-      // Merge into session history
       const ordered = scrapedNewestFirst.slice().reverse();
       ordered.forEach(r => {
         if (!this.history.some(h => h.period === r.period)) {
@@ -405,7 +415,7 @@
 
       let settledViaBet = false;
 
-      // 1. Settle Active Bet (if any)
+      // 1. Settle Active Bet
       if (this.pending && this._gte(newest.period, this.pending.period)) {
         const matched = scrapedNewestFirst.find(r => r.period === this.pending.period) ||
                         this.history.find(r => r.period === this.pending.period);
@@ -418,6 +428,18 @@
             this.pnl += profit;
             this.wins += 1;
             this.level = 0;
+
+            // Handle Recovery Pool
+            if (this.lossPool > 0) {
+              this.lossPool = Math.max(0, +(this.lossPool - profit).toFixed(2));
+              if (this.lossPool <= 0) {
+                this.inRecovery = false;
+                this.recoveryBase = 0;
+                this.lossPool = 0;
+                UI.toast(`✅ लॉस रिकवर! बेस बेट वापस ₹${fmt(this.s.baseStake)}`);
+              }
+            }
+
             this.lastBanner = {
               win: true,
               text: `#${shortPer(matched.period)} → ${matched.num} ${matched.size === 'B' ? 'BIG' : 'SMALL'}: WIN +₹${fmt(profit)}`,
@@ -426,13 +448,23 @@
             this.pnl -= p.stake;
             this.losses += 1;
             this.level += 1;
+            this.lossPool = +(this.lossPool + p.stake).toFixed(2);
+
             this.lastBanner = {
               win: false,
               text: `#${shortPer(matched.period)} → ${matched.num} ${matched.size === 'B' ? 'BIG' : 'SMALL'}: LOSS −₹${fmt(p.stake)}`,
             };
+
             if (this.level >= this.s.levels) {
               this.level = 0;
-              this.stop(`${this.s.levels} लेवल पूरे हुए — सेफ्टी स्टॉप`);
+              if (this.s.strategy === 'dragon') {
+                // Enter Dragon Wait-for-Streak Mode
+                this.waitingStreak = true;
+                const next50 = Math.max(1, Math.round(this.lossPool * 0.5));
+                UI.toast(`🐉 ${this.s.levels} लेवल लॉस! स्ट्रीक का इंतज़ार (अगला बेस ₹${next50})`);
+              } else {
+                this.stop(`${this.s.levels} लेवल पूरे हुए — सेफ्टी स्टॉप`);
+              }
             }
           }
           this._pushOutcome(win ? 'W' : 'L');
@@ -444,7 +476,7 @@
         this.pending = null;
       }
 
-      // 2. Settle Passive Prediction (even when Auto-Bet is OFF!)
+      // 2. Settle Passive Prediction (always tracks W/L dots even when betting is OFF or waiting)
       if (!settledViaBet && this.lastPred && this._gte(newest.period, this.lastPred.period)) {
         const matched = scrapedNewestFirst.find(r => r.period === this.lastPred.period) ||
                         this.history.find(r => r.period === this.lastPred.period);
@@ -461,7 +493,22 @@
         this.lastPred = null;
       }
 
-      // 3. Prepare Prediction for Current Target Period
+      // 3. Check Streak Detection if in Dragon Wait Mode
+      if (isNewPeriod && this.waitingStreak && this.history.length >= 2) {
+        const hLen = this.history.length;
+        const r1 = this.history[hLen - 1].size;
+        const r2 = this.history[hLen - 2].size;
+        if (r1 === r2) {
+          // Streak detected! Resume with 50% of total loss as First Bet
+          this.waitingStreak = false;
+          this.inRecovery = true;
+          this.recoveryBase = Math.max(1, Math.round(this.lossPool * 0.5));
+          this.level = 0;
+          UI.toast(`🐉 स्ट्रीक आ गई (${r1 === 'B' ? 'BIG' : 'SMALL'})! 50% रिकवरी बेट: ₹${this.recoveryBase}`);
+        }
+      }
+
+      // 4. Prepare Prediction for Current Target Period
       if (isNewPeriod) {
         this.lastSettledPeriod = newest.period;
         this._refreshPick();
@@ -494,7 +541,11 @@
 
     resetSession() {
       this.stop();
-      Object.assign(this, { pending: null, lastPred: null, level: 0, pnl: 0, wins: 0, losses: 0, outcomes: [], lastBanner: null });
+      Object.assign(this, {
+        pending: null, lastPred: null, level: 0, pnl: 0, wins: 0, losses: 0,
+        outcomes: [], lastBanner: null, waitingStreak: false, inRecovery: false,
+        lossPool: 0, recoveryBase: 0,
+      });
       if (!this.s.realMode) this.balance = Number(this.s.startBalance);
       UI.render();
     },
@@ -505,6 +556,9 @@
       LiveSource.setRoundSec(Number(ns.roundSec));
       if (!ns.realMode && !this.running) this.balance = Number(ns.startBalance);
       if (this.level >= ns.levels) this.level = 0;
+      if (ns.strategy !== 'dragon') {
+        this.waitingStreak = false;
+      }
       this._refreshPick();
       if (LiveSource.targetPeriod) {
         this.lastPred = { period: LiveSource.targetPeriod, pick: this.currentPick };
@@ -543,7 +597,7 @@
           ${t.rows.map(r => `<tr><td>${r.lvl}</td><td>${fmt(r.stake)}</td><td>${fmt(r.total)}</td></tr>`).join('')}
         </table>
         <div class="as-warn">
-          कुल ${levels} लेवल के लिए आवश्यक पूँजी: <b>₹${fmt(t.total)}</b>
+          कुल ${levels} लेवल के लिए आवश्यक पूँजी: <b>₹${fmt(t.total)}</b> (50% रिकवरी बेस: <b>₹${fmt(Math.round(t.total * 0.5))}</b>)
         </div>`;
     },
   };
@@ -713,7 +767,21 @@
       mb.textContent = s.realMode ? 'REAL' : 'SIM';
       mb.style.background = s.realMode ? '#e5484d' : '';
       mb.style.color = s.realMode ? '#fff' : '';
-      $('#as-bettype', r).textContent = s.realMode ? 'REAL BET' : 'VIRTUAL ₹';
+
+      const bt = $('#as-bettype', r);
+      if (E.waitingStreak) {
+        bt.textContent = '🐉 WAIT STREAK';
+        bt.style.background = '#f59e0b';
+        bt.style.color = '#111';
+      } else if (E.inRecovery) {
+        bt.textContent = `♻️ REC ₹${Math.round(E.lossPool)}`;
+        bt.style.background = '#9b5de5';
+        bt.style.color = '#fff';
+      } else {
+        bt.textContent = s.realMode ? 'REAL BET' : 'VIRTUAL ₹';
+        bt.style.background = '';
+        bt.style.color = '';
+      }
 
       $('#as-roundlen', r).textContent = s.roundSec + ' SEC';
       const last = E.history[E.history.length - 1];
@@ -723,8 +791,13 @@
       const big = pick === 'B';
       $('#as-sig', r).innerHTML = `<span class="as-arrow ${big ? 'as-big' : 'as-small'}">${big ? '▲' : '▼'}</span>
         <span class="as-word ${big ? 'as-big' : 'as-small'}">${big ? 'BIG' : 'SMALL'}</span>`;
-      const strat = Strategies[s.strategy] || Strategies.neural;
-      $('#as-sigsub', r).textContent = `${E.currentConf}% strength · ${strat.name}` + (E.pending ? ` · ₹${fmt(E.pending.stake)}` : '');
+
+      const strat = Strategies[s.strategy] || Strategies.dragon;
+      let subText = `${E.currentConf}% strength · ${strat.name}`;
+      if (E.waitingStreak) subText = `🐉 स्ट्रीक का इंतज़ार · Loss ₹${fmt(E.lossPool)} → Next ₹${Math.max(1, Math.round(E.lossPool * 0.5))}`;
+      else if (E.inRecovery) subText = `♻️ रिकवरी मोड (Base ₹${E.recoveryBase}) · बाकी ₹${fmt(E.lossPool)}`;
+      else if (E.pending) subText += ` · ₹${fmt(E.pending.stake)}`;
+      $('#as-sigsub', r).textContent = subText;
 
       $('#as-last6', r).innerHTML = E.history.slice(-6).map(x => `<span class="as-dotb ${x.size}">${x.size}</span>`).join('');
       const ps = E.patternStat();
@@ -734,7 +807,7 @@
       if (E.lastBanner) { b.textContent = E.lastBanner.text; b.className = 'as-banner ' + (E.lastBanner.win ? 'win' : 'loss'); }
 
       $('#as-bal', r).textContent = '₹' + fmt(E.balance);
-      $('#as-stake', r).textContent = '₹' + fmt(E.pending ? E.pending.stake : E.stake());
+      $('#as-stake', r).textContent = E.waitingStreak ? 'WAIT' : ('₹' + fmt(E.pending ? E.pending.stake : E.stake()));
       const pnl = $('#as-pnl', r);
       pnl.textContent = (E.pnl >= 0 ? '+' : '−') + '₹' + fmt(Math.abs(E.pnl));
       pnl.className = E.pnl > 0 ? 'as-pos' : E.pnl < 0 ? 'as-neg' : '';
@@ -766,7 +839,7 @@
     toast(msg) {
       const t = document.getElementById('as-toast'); if (!t) return;
       t.textContent = msg; t.classList.add('show');
-      clearTimeout(this._tt); this._tt = setTimeout(() => t.classList.remove('show'), 2200);
+      clearTimeout(this._tt); this._tt = setTimeout(() => t.classList.remove('show'), 2500);
     },
 
     /* ---------------- settings modal ---------------- */
@@ -847,7 +920,7 @@
             <div><label class="as-label">LEVELS TO MAINTAIN</label><input class="as-input" id="as-in-levels" type="number" inputmode="numeric" value="${d.levels}"></div>
           </div>
           <div class="as-chips">${chips('stake', [1, 2, 6, 10, 20, 50], v => '₹' + v)}</div>
-          <div class="as-chips">${chips('levels', [5, 6, 7, 8, 10], v => v + ' LVL')}</div>
+          <div class="as-chips">${chips('levels', [3, 4, 5, 6, 8, 10], v => v + ' LVL')}</div>
           <div class="as-toggle">
             <button class="${d.mult === 2 ? 'on' : ''}" data-m="mult" data-v="2">2X MARTINGALE</button>
             <button class="${d.mult === 3 ? 'on' : ''}" data-m="mult" data-v="3">3X LEVEL TRICK</button>
