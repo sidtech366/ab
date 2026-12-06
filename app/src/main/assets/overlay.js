@@ -1,5 +1,5 @@
 /*
- * VIP Auto Bot – Live DOM Scraper, Passive Tracker & Dragon 50% Recovery Engine
+ * VIP Auto Bot – Live DOM Scraper, Passive Tracker, Dragon 50% Recovery & 10s+Random(2-5s) Timing
  * Modules: Config, Store, LiveSource, AutoClicker, Strategies, Engine, Calc, UI
  * Public API: window.ASOverlay.{togglePanel, start, stop, betOnce}
  */
@@ -15,8 +15,9 @@
   const Config = {
     PAYOUT: 0.96,
     SCAN_MS: 800,
-    BET_DELAY_MIN: 1500,
-    BET_DELAY_MAX: 6500,
+    MIN_ELAPSED_SEC: 10,    // 10 सेकंड के पहले बेट नहीं लगेगा
+    BET_DELAY_MIN: 2000,    // 10s के बाद रैंडम वेट मिनिमम: 2 सेकंड
+    BET_DELAY_MAX: 5000,    // 10s के बाद रैंडम वेट मैक्सिमम: 5 सेकंड
     HISTORY_KEEP: 200,
     LS_SETTINGS: 'as_settings_v2',
     LS_POS: 'as_pos_v1',
@@ -151,14 +152,17 @@
 
   /* ========================== AutoClicker ========================= */
   const AutoClicker = {
-    async placeBet(pickSize, amount, targetPeriod) {
+    async placeBet(pickSize, amount, targetPeriod, skipDelay) {
       const label = pickSize === 'B' ? 'BIG' : 'SMALL';
       try {
-        const initialDelay = randMs(Config.BET_DELAY_MIN, Config.BET_DELAY_MAX);
-        await sleep(initialDelay);
+        if (!skipDelay) {
+          const waitMs = randMs(Config.BET_DELAY_MIN, Config.BET_DELAY_MAX);
+          UI.toast(`⏳ ${(waitMs / 1000).toFixed(1)}s वेट के बाद बेट…`);
+          await sleep(waitMs);
+        }
 
         if (!Engine.pending || Engine.pending.period !== targetPeriod) return false;
-        if (LiveSource.secondsLeft <= 4) {
+        if (LiveSource.secondsLeft <= 5) {
           UI.toast('समय कम है — बेट स्किप');
           return false;
         }
@@ -360,19 +364,22 @@
       if (this.pending && this.pending.period === LiveSource.targetPeriod) {
         return UI.toast('इस पीरियड पर पहले से बेट लगी है');
       }
-      this._place(LiveSource.targetPeriod);
+      this._place(LiveSource.targetPeriod, true);
     },
 
     _maybeAutoBet(targetPeriod) {
       if (!this.running || !targetPeriod || targetPeriod === '----') return;
-      if (this.waitingStreak) return; // Dragon Strategy: Wait silently until streak appears
+      if (this.waitingStreak) return;
       if (this.pending && this.pending.period === targetPeriod) return;
-      if (LiveSource.secondsLeft > 7) {
-        this._place(targetPeriod);
+
+      // 10 सेकंड के पहले बेट नहीं लगाना है (e.g. 30s round me secondsLeft <= 20 hone par hi trigger hoga)
+      const elapsed = LiveSource.roundSec - LiveSource.secondsLeft;
+      if (elapsed >= Config.MIN_ELAPSED_SEC && LiveSource.secondsLeft > 7) {
+        this._place(targetPeriod, false);
       }
     },
 
-    _place(period) {
+    _place(period, skipDelay) {
       const stake = this.stake();
       if (this.balance > 0 && stake > this.balance) {
         this.stop('बैलेंस कम — बॉट रुका');
@@ -384,7 +391,7 @@
       this.lastPred = { period, pick };
 
       if (this.s.realMode) {
-        AutoClicker.placeBet(pick, stake, period);
+        AutoClicker.placeBet(pick, stake, period, skipDelay);
       } else {
         this.balance -= stake;
         UI.toast(`Sim bet: ₹${fmt(stake)} on ${pick === 'B' ? 'BIG' : 'SMALL'}`);
@@ -429,7 +436,6 @@
             this.wins += 1;
             this.level = 0;
 
-            // Handle Recovery Pool
             if (this.lossPool > 0) {
               this.lossPool = Math.max(0, +(this.lossPool - profit).toFixed(2));
               if (this.lossPool <= 0) {
@@ -458,7 +464,6 @@
             if (this.level >= this.s.levels) {
               this.level = 0;
               if (this.s.strategy === 'dragon') {
-                // Enter Dragon Wait-for-Streak Mode
                 this.waitingStreak = true;
                 const next50 = Math.max(1, Math.round(this.lossPool * 0.5));
                 UI.toast(`🐉 ${this.s.levels} लेवल लॉस! स्ट्रीक का इंतज़ार (अगला बेस ₹${next50})`);
@@ -476,7 +481,7 @@
         this.pending = null;
       }
 
-      // 2. Settle Passive Prediction (always tracks W/L dots even when betting is OFF or waiting)
+      // 2. Settle Passive Prediction
       if (!settledViaBet && this.lastPred && this._gte(newest.period, this.lastPred.period)) {
         const matched = scrapedNewestFirst.find(r => r.period === this.lastPred.period) ||
                         this.history.find(r => r.period === this.lastPred.period);
@@ -499,7 +504,6 @@
         const r1 = this.history[hLen - 1].size;
         const r2 = this.history[hLen - 2].size;
         if (r1 === r2) {
-          // Streak detected! Resume with 50% of total loss as First Bet
           this.waitingStreak = false;
           this.inRecovery = true;
           this.recoveryBase = Math.max(1, Math.round(this.lossPool * 0.5));
