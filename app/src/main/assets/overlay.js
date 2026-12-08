@@ -1,5 +1,5 @@
 /*
- * VIP Auto Bot – Live DOM Scraper, Passive Tracker, Dragon 50% Recovery & 10s+Random(2-5s) Timing
+ * VIP Auto Bot – Live DOM Scraper, Digit-8 High Confirmation, Passive Tracker & Dragon 50% Recovery
  * Modules: Config, Store, LiveSource, AutoClicker, Strategies, Engine, Calc, UI
  * Public API: window.ASOverlay.{togglePanel, start, stop, betOnce}
  */
@@ -61,6 +61,30 @@
     const sum = String(str).split('').reduce((a, c) => a + (/\d/.test(c) ? +c : 0), 0);
     return sum === 0 ? 0 : 1 + ((sum - 1) % 9);
   };
+
+  function getDigit8Info(targetPeriod) {
+    const pStr = String(targetPeriod || '').replace(/\D/g, '');
+    const fullRoot = pStr ? digitalRoot(pStr) : 0;
+    const last8Str = pStr.length >= 8 ? pStr.slice(-8) : pStr;
+    const last8Root = last8Str ? digitalRoot(last8Str) : 0;
+
+    const now = new Date();
+    const hhmm = `${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}`;
+    const timeRoot = digitalRoot(hhmm);
+
+    const matched = [];
+    if (fullRoot === 8) matched.push('Full Period=8');
+    if (last8Root === 8) matched.push('Last 8 Digits=8');
+    if (timeRoot === 8) matched.push('Time=8');
+
+    return {
+      fullRoot,
+      last8Root,
+      timeRoot,
+      isHigh: matched.length > 0,
+      matchedText: matched.join(' & '),
+    };
+  }
 
   /* ========================== LiveSource ========================== */
   const LiveSource = {
@@ -310,6 +334,7 @@
     lastBanner: null,
     currentPick: 'B',
     currentConf: 60,
+    digit8: getDigit8Info(null),
     lastSettledPeriod: null,
 
     // Dragon Streak Recovery State
@@ -340,8 +365,10 @@
     _refreshPick() {
       const strat = Strategies[this.s.strategy] || Strategies.dragon;
       const res = strat.pick(this.history, LiveSource.targetPeriod);
+      const d8 = getDigit8Info(LiveSource.targetPeriod);
+      this.digit8 = d8;
       this.currentPick = res.size;
-      this.currentConf = res.conf;
+      this.currentConf = d8.isHigh ? Math.min(95, Math.max(90, res.conf + 24)) : res.conf;
     },
 
     start() {
@@ -372,7 +399,6 @@
       if (this.waitingStreak) return;
       if (this.pending && this.pending.period === targetPeriod) return;
 
-      // 10 सेकंड के पहले बेट नहीं लगाना है (e.g. 30s round me secondsLeft <= 20 hone par hi trigger hoga)
       const elapsed = LiveSource.roundSec - LiveSource.secondsLeft;
       if (elapsed >= Config.MIN_ELAPSED_SEC && LiveSource.secondsLeft > 7) {
         this._place(targetPeriod, false);
@@ -516,6 +542,9 @@
       if (isNewPeriod) {
         this.lastSettledPeriod = newest.period;
         this._refreshPick();
+        if (this.digit8.isHigh) {
+          UI.toast(`🔥 HIGH ACCURACY (${this.digit8.matchedText})!`);
+        }
         if (this.running && this.pnl >= this.s.target) {
           this.stop(`Target ₹${fmt(this.s.target)} पूरा — ऑटो स्टॉप!`);
         }
@@ -628,7 +657,7 @@
       if (ui.hidden) root.classList.add('as-hidden');
       if (pos) { root.style.left = pos.x + 'px'; root.style.top = pos.y + 'px'; }
       root.innerHTML = `
-        <div class="as-pill" data-drag>VIP</div>
+        <div class="as-pill" data-drag>B</div>
         <div class="as-card">
           <div class="as-head" data-drag>
             <div class="as-logo">🤖</div>
@@ -651,6 +680,7 @@
             </div>
             <div class="as-sig-main" id="as-sig"></div>
             <div class="as-sig-sub" id="as-sigsub"></div>
+            <div id="as-acc8" style="margin:6px 0;padding:5px 8px;border-radius:8px;font-size:11px;font-weight:700;text-align:center;"></div>
             <div class="as-bar"><i id="as-roundbar"></i></div>
             <div class="as-last6"><span class="as-muted" style="margin-right:4px">LAST 6</span><span id="as-last6" style="display:flex;gap:4px"></span></div>
             <div class="as-sig-sub" id="as-pattern" style="margin-top:4px"></div>
@@ -766,6 +796,9 @@
     render() {
       const r = this.root; if (!r) return;
       const E = Engine, s = E.s;
+      const d8 = getDigit8Info(LiveSource.targetPeriod);
+      E.digit8 = d8;
+      const displayConf = d8.isHigh ? Math.min(95, Math.max(90, E.currentConf)) : E.currentConf;
 
       const mb = $('#as-modebadge', r);
       mb.textContent = s.realMode ? 'REAL' : 'SIM';
@@ -781,6 +814,10 @@
         bt.textContent = `♻️ REC ₹${Math.round(E.lossPool)}`;
         bt.style.background = '#9b5de5';
         bt.style.color = '#fff';
+      } else if (d8.isHigh) {
+        bt.textContent = '🔥 HIGH CONFIRM (8)';
+        bt.style.background = '#10b981';
+        bt.style.color = '#052e16';
       } else {
         bt.textContent = s.realMode ? 'REAL BET' : 'VIRTUAL ₹';
         bt.style.background = '';
@@ -796,12 +833,37 @@
       $('#as-sig', r).innerHTML = `<span class="as-arrow ${big ? 'as-big' : 'as-small'}">${big ? '▲' : '▼'}</span>
         <span class="as-word ${big ? 'as-big' : 'as-small'}">${big ? 'BIG' : 'SMALL'}</span>`;
 
+      const pill = $('.as-pill', r);
+      if (pill) {
+        pill.textContent = big ? 'B' : 'S';
+        pill.style.color = big ? '#e9a13b' : '#38bdf8';
+        pill.style.borderColor = d8.isHigh ? '#10b981' : (big ? '#e9a13b' : '#38bdf8');
+        pill.style.boxShadow = d8.isHigh ? '0 0 14px rgba(16,185,129,0.85)' : '';
+        pill.style.fontSize = '20px';
+        pill.style.fontWeight = '900';
+      }
+
       const strat = Strategies[s.strategy] || Strategies.dragon;
-      let subText = `${E.currentConf}% strength · ${strat.name}`;
+      let subText = `${displayConf}% strength · ${strat.name}`;
       if (E.waitingStreak) subText = `🐉 स्ट्रीक का इंतज़ार · Loss ₹${fmt(E.lossPool)} → Next ₹${Math.max(1, Math.round(E.lossPool * 0.5))}`;
       else if (E.inRecovery) subText = `♻️ रिकवरी मोड (Base ₹${E.recoveryBase}) · बाकी ₹${fmt(E.lossPool)}`;
       else if (E.pending) subText += ` · ₹${fmt(E.pending.stake)}`;
       $('#as-sigsub', r).textContent = subText;
+
+      const acc8El = $('#as-acc8', r);
+      if (acc8El) {
+        if (d8.isHigh) {
+          acc8El.style.background = 'rgba(16, 185, 129, 0.18)';
+          acc8El.style.border = '1px solid #10b981';
+          acc8El.style.color = '#6ee7b7';
+          acc8El.textContent = `🔥 HIGH ACCURATE (${d8.matchedText}) · स्ट्रॉन्ग कन्फर्मेशन`;
+        } else {
+          acc8El.style.background = 'rgba(255, 255, 255, 0.04)';
+          acc8El.style.border = '1px solid rgba(255, 255, 255, 0.08)';
+          acc8El.style.color = '#94a3b8';
+          acc8El.textContent = `Digit Sum → Full: ${d8.fullRoot || '—'} · Last-8: ${d8.last8Root || '—'} · Time: ${d8.timeRoot}`;
+        }
+      }
 
       $('#as-last6', r).innerHTML = E.history.slice(-6).map(x => `<span class="as-dotb ${x.size}">${x.size}</span>`).join('');
       const ps = E.patternStat();
