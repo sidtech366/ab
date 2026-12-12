@@ -1,6 +1,10 @@
 /*
- * VIP Auto Bot – Android WebView Overlay (10P Adaptive Trend + 2-2 Pair + 3-Loss Auto-Skip)
- * Public API: window.ASOverlay.{togglePanel, start, stop, betOnce, setSource, _remount}
+ * VIP Auto Bot – Android WebView Overlay
+ * Features:
+ *   - 10-Period Trend AI (Straight / Opposite / SSBB->B / BBSS->S)
+ *   - Playing Amount % Distributed Across N Levels (Resets on Current Balance after every WIN)
+ *   - 3-Loss Pattern Wait (Waits for 3+ B, 3+ S, SSBB->B, or BBSS->S before Level 4)
+ *   - Compact 248px UI + Live History Table
  */
 (function () {
   'use strict';
@@ -10,20 +14,17 @@
     return;
   }
 
-  const LS_CFG = 'as_10p_cfg_v2';
+  const LS_CFG = 'as_10p_cfg_v3';
   const LS_POS = 'as_10p_pos_v1';
   const ROW_RE = /(20\d{10,})\s+(\d)\s+(Big|Small)/gi;
   const BAL_RE = /[₹]\s*([\d,]+\.?\d*)/;
 
   const DEFAULTS = {
     realMode: true,       // true = Real DOM Clicks, false = Virtual Sim Test
-    baseStake: 10,        // Base bet (₹)
-    winBalPct: 20,        // % of current balance to carry after a WIN (0 = off)
-    winLevels: 3,         // Max consecutive win levels to compound balance
-    mult: 2,              // 2 = 2X Martingale on loss, 3 = 3X
-    lossLevels: 5,        // Max loss levels before safety stop
-    skipOn3Loss: true,    // Pause betting after 3 consecutive losses until trend syncs
-    targetProfit: 500,    // Auto-stop profit target (₹)
+    playPct: 50,          // % of current balance to distribute across levels
+    lossLevels: 5,        // Total levels for the playing amount distribution
+    mult: 2,              // 2 = 2X Martingale, 3 = 3X Level
+    targetProfit: 500,    // Auto-stop profit target (Rs)
     roundSec: 30,
     simBalance: 1000,
   };
@@ -59,16 +60,17 @@
 
   const state = {
     running: false,
-    lossLevel: 0,
-    winStreak: 0,
+    lossLevel: 0,         // 0 to cfg.lossLevels - 1
+    sessionPool: 0,       // Current cycle's allocated playing amount (e.g., 50% of balance)
+    waitingPattern: false,// True after 3 consecutive losses until BBB/SSS/SSBB/BBSS appears
+    triggeredPick: null,  // 'B' or 'S' locked when pattern triggers after 3-loss wait
     balance: cfg.simBalance,
     pnl: 0,
     wins: 0,
     losses: 0,
     pendingBet: null,     // { period, pick, stake, real }
-    lastPred: null,       // { period, pick, shouldSkip }
+    lastPred: null,       // { period, pick, blocked }
     lastAnalyzedPeriod: null,
-    isSkipping: false,
     historyLog: [],       // [{ period, pick, resNum, resSize, stake, won, isBet }]
   };
 
@@ -91,12 +93,41 @@
     catch (e) { return String(a) >= String(b); }
   }
 
-  function currentStake() {
-    if (state.winStreak > 0 && cfg.winBalPct > 0 && state.balance > 0) {
-      const rolled = Math.round((state.balance * cfg.winBalPct) / 100);
-      return Math.max(1, Math.min(Math.floor(state.balance), rolled));
+  /* ===================== LEVEL DISTRIBUTION ENGINE ===================== */
+  // Distributes `pool` across `levels` using geometric multiplier `mult`
+  function getLevelPlan(pool, levels, mult) {
+    const safePool = Math.max(0, Number(pool) || 0);
+    const L = Math.max(1, Math.floor(Number(levels) || 5));
+    const M = Math.max(1, Number(mult) || 2);
+
+    let weightSum = 0;
+    for (let i = 0; i < L; i++) {
+      weightSum += Math.pow(M, i);
     }
-    return Math.round(cfg.baseStake * Math.pow(cfg.mult, state.lossLevel) * 100) / 100;
+
+    const stakes = [];
+    for (let i = 0; i < L; i++) {
+      const raw = (safePool * Math.pow(M, i)) / weightSum;
+      stakes.push(Math.max(1, Math.floor(raw)));
+    }
+    return stakes;
+  }
+
+  function resetCyclePool() {
+    const bal = Math.max(0, Number(state.balance) || 0);
+    state.sessionPool = +((bal * cfg.playPct) / 100).toFixed(2);
+    state.lossLevel = 0;
+    state.waitingPattern = false;
+    state.triggeredPick = null;
+  }
+
+  function currentStake() {
+    if (state.sessionPool <= 0 && state.balance > 0) {
+      state.sessionPool = +((state.balance * cfg.playPct) / 100).toFixed(2);
+    }
+    const plan = getLevelPlan(state.sessionPool, cfg.lossLevels, cfg.mult);
+    const idx = Math.min(state.lossLevel, plan.length - 1);
+    return plan[idx] || 1;
   }
 
   /* ===================== 1. DOM SCRAPER ===================== */
@@ -157,21 +188,32 @@
     return cfg.roundSec - (Math.floor(Date.now() / 1000) % cfg.roundSec);
   }
 
-  /* ================= 2. ADAPTIVE 10-PERIOD TREND ENGINE ================= */
-  function getConsecutiveMisses() {
-    let misses = 0;
-    for (let i = 0; i < state.historyLog.length; i++) {
-      if (!state.historyLog[i].won) misses++;
-      else break;
-    }
-    return misses;
+  /* ================= 2. 10-PERIOD TREND & PATTERN ENGINE ================= */
+  // Checks the 4 specific trigger patterns:
+  // 1) Minimum 3 continuous B -> 'B'
+  // 2) Minimum 3 continuous S -> 'S'
+  // 3) SSBB -> 'B'
+  // 4) BBSS -> 'S'
+  function checkWaitTriggerPattern(history10) {
+    const n = history10.length;
+    if (n < 3) return null;
+    const seq = history10.map(x => x.size);
+    const tail3 = seq.slice(-3).join('');
+    const tail4 = n >= 4 ? seq.slice(-4).join('') : '';
+
+    if (tail3 === 'BBB') return { pick: 'B', label: '3+ Continue BIG (BBB)' };
+    if (tail3 === 'SSS') return { pick: 'S', label: '3+ Continue SMALL (SSS)' };
+    if (tail4 === 'SSBB') return { pick: 'B', label: 'SSBB Pattern -> BIG' };
+    if (tail4 === 'BBSS') return { pick: 'S', label: 'BBSS Pattern -> SMALL' };
+
+    return null;
   }
 
   function analyze10Trend(history10) {
     const n = history10.length;
     if (n < 4) {
       const last = n ? history10[n - 1].size : 'B';
-      return { pick: last, trend: '⏳ स्कैनिंग...', detail: '10 पीरियड डेटा लोड हो रहा है', conf: 55, bCount: 0, sCount: 0, shouldSkip: false };
+      return { pick: last, trend: 'Scanning...', detail: '10 period data load ho raha hai', conf: 55, bCount: 0, sCount: 0 };
     }
 
     const seq = history10.map(x => x.size);
@@ -180,8 +222,8 @@
     const last = seq[n - 1];
     const prev1 = seq[n - 2];
     const prev2 = seq[n - 3];
-    const prev3 = seq[n - 4];
     const opp = last === 'B' ? 'S' : 'B';
+    const tail4 = seq.slice(-4).join('');
 
     // Recency-weighted score (newest 5 get 2x weight)
     let bScore = 0, sScore = 0;
@@ -202,25 +244,25 @@
       else break;
     }
 
-    const misses = getConsecutiveMisses();
-    const rec3 = seq.slice(-3);
-    const rec3B = rec3.filter(x => x === 'B').length;
-    const liveMom = rec3B >= 2 ? 'B' : 'S';
-
-    // Detect 2-2 Double Pair pattern (e.g., B-B-S-S or S-S-B-B)
-    const isDoublePair = (last === prev1) && (prev2 === prev3) && (last !== prev2);
-
-    // --- RULE 1: Choppy Market Guard (3+ Consecutive Misses -> Pause & Sync) ---
-    if (cfg.skipOn3Loss && misses >= 3 && tailStreak < 3) {
-      const syncPick = isDoublePair ? opp : liveMom;
+    // --- RULE 1: Explicit SSBB -> B and BBSS -> S Rule ---
+    if (tail4 === 'SSBB') {
       return {
-        pick: syncPick,
-        trend: `⏸️ Choppy Guard (${misses}L Wait)`,
-        detail: `मार्केट अस्थिर — 1 जीत सिंक होने तक बेट होल्ड पर`,
-        conf: 50,
+        pick: 'B',
+        trend: 'SSBB Pattern -> BIG',
+        detail: 'Last 4 SSBB bana hai — BIG pakad kar chal rahe hain',
+        conf: 82,
         bCount,
         sCount,
-        shouldSkip: true,
+      };
+    }
+    if (tail4 === 'BBSS') {
+      return {
+        pick: 'S',
+        trend: 'BBSS Pattern -> SMALL',
+        detail: 'Last 4 BBSS bana hai — SMALL pakad kar chal rahe hain',
+        conf: 82,
+        bCount,
+        sCount,
       };
     }
 
@@ -228,100 +270,69 @@
     if (tailStreak >= 7) {
       return {
         pick: opp,
-        trend: `🔄 Reversal (${tailStreak}x Streak)`,
-        detail: `लगातार ${tailStreak} राउंड — अब ट्रेंड पलटने का झुकाव`,
+        trend: `Reversal (${tailStreak}x Streak)`,
+        detail: `Lagatar ${tailStreak} round ek side — ab opposite shift`,
         conf: 78,
         bCount,
         sCount,
-        shouldSkip: false,
       };
     }
 
-    // --- RULE 3: 2-2 Double Pair Flip (Fixes BB-SS-BB out-of-phase trap) ---
-    if (isDoublePair) {
-      return {
-        pick: opp,
-        trend: `👯 2-2 Pair Flip (${prev2}${prev3}→${prev1}${last})`,
-        detail: `2-2 के जोड़े बन रहे हैं — अब ${opp === 'B' ? 'BIG' : 'SMALL'} पर पलटने का सिग्नल`,
-        conf: 77,
-        bCount,
-        sCount,
-        shouldSkip: false,
-      };
-    }
-
-    // --- RULE 4: 2-Loss Phase Flip ---
-    if (misses === 2) {
-      const flipPick = tailStreak >= 3 ? last : opp;
-      return {
-        pick: flipPick,
-        trend: `⚡ Phase Sync (2L Adjust)`,
-        detail: `2 लॉस के बाद फेज़ एडजस्ट — ${flipPick === 'B' ? 'BIG' : 'SMALL'} सिग्नल`,
-        conf: 74,
-        bCount,
-        sCount,
-        shouldSkip: false,
-      };
-    }
-
-    // --- RULE 5: Active Dragon Streak (3x to 6x in a row) ---
-    if (tailStreak >= 3 && tailStreak <= 6) {
+    // --- RULE 3: Straight Chale to Straight (2x to 6x continuous streak) ---
+    if (tailStreak >= 2 && tailStreak <= 6) {
       return {
         pick: last,
-        trend: `🐉 Dragon (${tailStreak}x ${last === 'B' ? 'BIG' : 'SMALL'})`,
-        detail: `${tailStreak}x लगातार ${last === 'B' ? 'BIG' : 'SMALL'} — स्ट्रीक ट्रेंड सक्रिय`,
+        trend: `Straight (${tailStreak}x ${last === 'B' ? 'BIG' : 'SMALL'})`,
+        detail: `Straight trend chal raha hai — ${last === 'B' ? 'BIG' : 'SMALL'} continue`,
         conf: Math.min(86, 68 + tailStreak * 3),
         bCount,
         sCount,
-        shouldSkip: false,
       };
     }
 
-    // --- RULE 6: Strict Ping-Pong Zig-Zag ---
-    if (flips >= 7 && last !== prev1 && prev1 !== prev2) {
+    // --- RULE 4: Opposite Chale to Opposite (Zig-Zag / Alternation) ---
+    if (last !== prev1 && prev1 !== prev2) {
       return {
         pick: opp,
-        trend: `🏓 Ping-Pong (${flips}/9 Flips)`,
-        detail: `तेज़ अल्टरनेट (B-S-B-S) पैटर्न सक्रिय`,
-        conf: Math.min(82, 64 + flips * 2),
+        trend: `Opposite Zig-Zag (${flips}/9 Flips)`,
+        detail: `Opposite pattern chal raha hai — next ${opp === 'B' ? 'BIG' : 'SMALL'}`,
+        conf: Math.min(82, 65 + flips * 2),
         bCount,
         sCount,
-        shouldSkip: false,
       };
     }
 
-    // --- RULE 7: Recency-Weighted Momentum ---
-    if (bScore >= sScore + 3) {
+    // --- RULE 5: 10-Period Recency Momentum ---
+    if (bScore >= sScore + 2) {
       return {
         pick: 'B',
-        trend: `📊 Recent BIG Wave (${bCount}B/${sCount}S)`,
-        detail: `ताज़ा 5 राउंड में BIG का ज़ोर ज़्यादा`,
+        trend: `BIG Trend (${bCount}B/${sCount}S)`,
+        detail: 'Last 10 periods mein BIG momentum strong hai',
         conf: 72,
         bCount,
         sCount,
-        shouldSkip: false,
       };
     }
-    if (sScore >= bScore + 3) {
+    if (sScore >= bScore + 2) {
       return {
         pick: 'S',
-        trend: `📊 Recent SMALL Wave (${bCount}B/${sCount}S)`,
-        detail: `ताज़ा 5 राउंड में SMALL का ज़ोर ज़्यादा`,
+        trend: `SMALL Trend (${bCount}B/${sCount}S)`,
+        detail: 'Last 10 periods mein SMALL momentum strong hai',
         conf: 72,
         bCount,
         sCount,
-        shouldSkip: false,
       };
     }
 
+    const rec3B = seq.slice(-3).filter(x => x === 'B').length;
+    const momPick = rec3B >= 2 ? 'B' : 'S';
     return {
-      pick: liveMom,
-      trend: `🌊 Micro Wave (${bCount}B : ${sCount}S)`,
-      detail: `आखिरी 3 राउंड के मोमेंटम से ${liveMom === 'B' ? 'BIG' : 'SMALL'}`,
+      pick: momPick,
+      trend: `Wave (${bCount}B : ${sCount}S)`,
+      detail: `Recent momentum ke hisab se ${momPick === 'B' ? 'BIG' : 'SMALL'}`,
       conf: 65,
       bCount,
       sCount,
-      shouldSkip: false,
     };
   }
 
@@ -331,13 +342,13 @@
     try {
       if (!skipDelay) {
         const waitMs = randMs(2000, 5000);
-        showToast(`⏳ ${(waitMs / 1000).toFixed(1)}s वेट…`);
+        showToast(`Wait ${(waitMs / 1000).toFixed(1)}s before bet...`);
         await sleep(waitMs);
       }
 
       if (!state.pendingBet || state.pendingBet.period !== targetPeriod) return false;
       if (scrapeTimerSec() <= 5) {
-        showToast('समय कम — बेट स्किप');
+        showToast('Time kam hai — bet skip');
         return false;
       }
 
@@ -355,7 +366,7 @@
         }
       }
       if (!betBtn) {
-        showToast(`${label} बटन नहीं मिला`);
+        showToast(`${label} button nahi mila`);
         return false;
       }
 
@@ -398,7 +409,7 @@
 
       if (confirmBtn) {
         confirmBtn.click();
-        showToast(`✅ Bet: ₹${fmt(amount)} on ${label}`);
+        showToast(`Bet Confirmed: Rs.${fmt(amount)} on ${label}`);
         return true;
       }
     } catch (e) {}
@@ -406,29 +417,33 @@
   }
 
   function placeBet(targetPeriod, pick, skipDelay) {
+    if (state.lossLevel === 0 && state.sessionPool <= 0) {
+      resetCyclePool();
+    }
     const stake = currentStake();
     if (state.balance > 0 && stake > state.balance) {
-      stopBot('⚠️ बैलेंस कम — Auto Bot रुका');
+      stopBot('Balance kam hai — Auto Bot ruka');
       return;
     }
 
     state.pendingBet = { period: targetPeriod, pick, stake, real: cfg.realMode };
-    state.lastPred = { period: targetPeriod, pick, shouldSkip: false };
+    state.lastPred = { period: targetPeriod, pick, blocked: false };
 
     if (cfg.realMode) {
       executeRealBet(pick, stake, targetPeriod, skipDelay);
     } else {
       state.balance = +(state.balance - stake).toFixed(2);
-      showToast(`🎮 Sim: ₹${fmt(stake)} on ${pick === 'B' ? 'BIG' : 'SMALL'}`);
+      showToast(`Sim Bet (L${state.lossLevel + 1}): Rs.${fmt(stake)} on ${pick === 'B' ? 'BIG' : 'SMALL'}`);
     }
     renderUI();
   }
 
   function startBot() {
     if (state.running) return;
+    if (state.lossLevel === 0) resetCyclePool();
     state.running = true;
     keepAwake(true);
-    showToast(cfg.realMode ? '▶ Auto Bot Started (REAL)' : '▶ Auto Bot Started (SIM)');
+    showToast(`Auto Bot Started (${cfg.playPct}% Pool -> ${cfg.lossLevels} Levels)`);
     renderUI();
   }
 
@@ -446,7 +461,7 @@
     t.textContent = msg;
     t.style.opacity = '1';
     clearTimeout(t._tid);
-    t._tid = setTimeout(() => { t.style.opacity = '0'; }, 2200);
+    t._tid = setTimeout(() => { t.style.opacity = '0'; }, 2400);
   }
 
   function mountUI() {
@@ -546,6 +561,11 @@
           width: 100%; background: #0f172a; border: 1px solid #334155; color: #fff;
           border-radius: 4px; padding: 3px 5px; font-size: 10px; box-sizing: border-box;
         }
+        .wg10-plan-preview {
+          font-size: 8.5px; color: #34d399; background: rgba(16,185,129,0.1);
+          border: 1px solid rgba(16,185,129,0.25); border-radius: 5px;
+          padding: 4px 5px; margin-bottom: 5px; line-height: 1.3;
+        }
         .wg10-hist-head {
           display: flex; justify-content: space-between; align-items: center;
           padding: 3px 1px; color: #94a3b8; font-size: 9px; border-top: 1px solid rgba(255,255,255,0.08);
@@ -602,7 +622,7 @@
 
           <div class="wg10-trendbox">
             <div class="wg10-tname" id="wg10-tname">Scanning 10 periods...</div>
-            <div class="wg10-tdesc" id="wg10-tdesc">गेम डेटा लोड हो रहा है</div>
+            <div class="wg10-tdesc" id="wg10-tdesc">Game data load ho raha hai</div>
           </div>
 
           <div class="wg10-pred">
@@ -611,16 +631,16 @@
               <div class="wg10-pick B" id="wg10-pick">BIG</div>
             </div>
             <div style="text-align:right;">
-              <div style="font-size:8px;color:#94a3b8;" id="wg10-rolltag">CARRY ${cfg.winBalPct}%</div>
+              <div style="font-size:8px;color:#94a3b8;" id="wg10-pooltag">POOL 50%: Rs.500</div>
               <b id="wg10-conf" style="font-size:11px;color:#10b981;">65%</b>
             </div>
           </div>
 
           <div class="wg10-stats">
-            <div class="wg10-st"><small>BAL</small><b id="wg10-bal">₹1000</b></div>
-            <div class="wg10-st"><small>BET</small><b id="wg10-bet">₹10</b></div>
-            <div class="wg10-st"><small>P/L</small><b id="wg10-pnl">+₹0</b></div>
-            <div class="wg10-st"><small id="wg10-lvllbl">L-LVL</small><b id="wg10-lvl">1/${cfg.lossLevels}</b></div>
+            <div class="wg10-st"><small>BAL</small><b id="wg10-bal">Rs.1000</b></div>
+            <div class="wg10-st"><small>BET</small><b id="wg10-bet">Rs.16</b></div>
+            <div class="wg10-st"><small>P/L</small><b id="wg10-pnl">+Rs.0</b></div>
+            <div class="wg10-st"><small id="wg10-lvllbl">LEVEL</small><b id="wg10-lvl">1/${cfg.lossLevels}</b></div>
           </div>
 
           <div class="wg10-btns">
@@ -632,26 +652,18 @@
 
           <div class="wg10-cfg" id="wg10-cfg">
             <div class="wg10-cfg-grid">
-              <div><label>BASE BET (₹)</label><input type="number" id="in-stake" value="${cfg.baseStake}"></div>
-              <div><label>TARGET PROFIT (₹)</label><input type="number" id="in-target" value="${cfg.targetProfit}"></div>
-              <div><label style="color:#34d399;">WIN BAL CARRY (%)</label><input type="number" id="in-winpct" min="0" max="100" value="${cfg.winBalPct}"></div>
-              <div><label style="color:#34d399;">WIN LEVELS (MAX)</label><input type="number" id="in-winlvl" min="1" max="15" value="${cfg.winLevels}"></div>
-              <div><label>LOSS LEVELS</label><input type="number" id="in-lvl" min="1" max="15" value="${cfg.lossLevels}"></div>
+              <div><label style="color:#34d399;">PLAYING AMT (%)</label><input type="number" id="in-playpct" min="5" max="100" value="${cfg.playPct}"></div>
+              <div><label style="color:#34d399;">TOTAL LEVELS</label><input type="number" id="in-lvl" min="1" max="15" value="${cfg.lossLevels}"></div>
               <div>
-                <label>LOSS MULT</label>
+                <label>MULTIPLIER</label>
                 <select id="in-mult">
                   <option value="2" ${cfg.mult === 2 ? 'selected' : ''}>2X</option>
                   <option value="3" ${cfg.mult === 3 ? 'selected' : ''}>3X</option>
                 </select>
               </div>
-              <div style="grid-column: span 2;">
-                <label style="color:#fbbf24;">3-LOSS CHOPPY GUARD</label>
-                <select id="in-skip3">
-                  <option value="true" ${cfg.skipOn3Loss ? 'selected' : ''}>ON (3 लॉस पर वेट करके सिंक करें)</option>
-                  <option value="false" ${!cfg.skipOn3Loss ? 'selected' : ''}>OFF (लगातार बेट लगाएँ)</option>
-                </select>
-              </div>
+              <div><label>TARGET PROFIT (Rs)</label><input type="number" id="in-target" value="${cfg.targetProfit}"></div>
             </div>
+            <div class="wg10-plan-preview" id="wg10-plan-preview"></div>
             <div style="display:flex;gap:4px;">
               <button class="wg10-btn start" id="wg10-savecfg" style="padding:4px;">SAVE</button>
               <button class="wg10-btn stop" id="wg10-reset" style="padding:4px;">RESET</button>
@@ -668,7 +680,7 @@
                 <tr><th>PER</th><th>SIG</th><th>RES</th><th>BET</th><th>W/L</th></tr>
               </thead>
               <tbody id="wg10-tbody">
-                <tr><td colspan="5" style="color:#64748b;padding:8px;">इंतज़ार…</td></tr>
+                <tr><td colspan="5" style="color:#64748b;padding:8px;">Intezaar...</td></tr>
               </tbody>
             </table>
           </div>
@@ -683,9 +695,22 @@
       document.body.appendChild(toast);
     }
 
+    resetCyclePool();
     bindEvents();
     makeDraggable(root);
+    updatePlanPreview();
     renderUI();
+  }
+
+  function updatePlanPreview() {
+    const el = document.getElementById('wg10-plan-preview');
+    if (!el) return;
+    const pct = Math.min(100, Math.max(1, Number(document.getElementById('in-playpct')?.value) || cfg.playPct));
+    const lvls = Math.min(15, Math.max(1, Number(document.getElementById('in-lvl')?.value) || cfg.lossLevels));
+    const mult = Number(document.getElementById('in-mult')?.value) || cfg.mult;
+    const pool = Math.round((state.balance * pct) / 100);
+    const plan = getLevelPlan(pool, lvls, mult);
+    el.innerHTML = `Pool (${pct}% of Rs.${fmt(state.balance)}) = <b>Rs.${fmt(pool)}</b><br>Levels: ${plan.map(x => 'Rs.' + x).join(' → ')}`;
   }
 
   function bindEvents() {
@@ -698,18 +723,19 @@
       cfg.realMode = !cfg.realMode;
       saveCfg(cfg);
       if (!cfg.realMode) state.balance = cfg.simBalance;
-      showToast(cfg.realMode ? '🔴 REAL AUTO-BET ON' : '🎮 SIM TEST MODE ON');
+      resetCyclePool();
+      showToast(cfg.realMode ? 'REAL AUTO-BET ON' : 'SIM TEST MODE ON');
       renderUI();
     });
 
     document.getElementById('wg10-start').addEventListener('click', () => {
-      state.running ? stopBot('■ Auto Bot Stopped') : startBot();
+      state.running ? stopBot('Auto Bot Stopped') : startBot();
     });
 
     document.getElementById('wg10-once').addEventListener('click', () => {
-      if (!state.lastPred) return showToast('डेटा लोड होने दें…');
+      if (!state.lastPred) return showToast('Data load hone dein...');
       if (state.pendingBet && state.pendingBet.period === state.lastPred.period) {
-        return showToast('पहले से बेट लगी है');
+        return showToast('Pehle se bet lagi hai');
       }
       placeBet(state.lastPred.period, state.lastPred.pick, true);
     });
@@ -717,37 +743,37 @@
     document.getElementById('wg10-cfgbtn').addEventListener('click', () => {
       showSettings = !showSettings;
       document.getElementById('wg10-cfg').classList.toggle('open', showSettings);
+      if (showSettings) updatePlanPreview();
+    });
+
+    ['in-playpct', 'in-lvl', 'in-mult'].forEach(id => {
+      const inp = document.getElementById(id);
+      if (inp) inp.addEventListener('input', updatePlanPreview);
     });
 
     document.getElementById('wg10-savecfg').addEventListener('click', () => {
-      cfg.baseStake = Math.max(1, Number(document.getElementById('in-stake').value) || 10);
-      cfg.targetProfit = Math.max(10, Number(document.getElementById('in-target').value) || 500);
-      cfg.winBalPct = Math.min(100, Math.max(0, Number(document.getElementById('in-winpct').value) || 0));
-      cfg.winLevels = Math.min(15, Math.max(1, Number(document.getElementById('in-winlvl').value) || 3));
+      cfg.playPct = Math.min(100, Math.max(1, Number(document.getElementById('in-playpct').value) || 50));
       cfg.lossLevels = Math.min(15, Math.max(1, Number(document.getElementById('in-lvl').value) || 5));
       cfg.mult = Number(document.getElementById('in-mult').value) || 2;
-      cfg.skipOn3Loss = document.getElementById('in-skip3').value === 'true';
+      cfg.targetProfit = Math.max(10, Number(document.getElementById('in-target').value) || 500);
       saveCfg(cfg);
-      if (state.lossLevel >= cfg.lossLevels) state.lossLevel = 0;
-      if (state.winStreak >= cfg.winLevels) state.winStreak = 0;
+      resetCyclePool();
       showSettings = false;
       document.getElementById('wg10-cfg').classList.remove('open');
-      showToast('✅ Level Setup Saved');
+      showToast(`Saved: ${cfg.playPct}% Pool -> ${cfg.lossLevels} Levels`);
       renderUI();
     });
 
     document.getElementById('wg10-reset').addEventListener('click', () => {
       stopBot();
-      state.lossLevel = 0;
-      state.winStreak = 0;
       state.pnl = 0;
       state.wins = 0;
       state.losses = 0;
       state.pendingBet = null;
-      state.isSkipping = false;
       state.historyLog = [];
       if (!cfg.realMode) state.balance = cfg.simBalance;
-      showToast('🔄 Reset Done');
+      resetCyclePool();
+      showToast('Reset Done');
       renderUI();
     });
 
@@ -808,40 +834,33 @@
     modeEl.textContent = cfg.realMode ? 'REAL' : 'SIM';
     modeEl.className = 'wg10-mode ' + (cfg.realMode ? 'real' : 'sim');
 
-    document.getElementById('wg10-bal').textContent = '₹' + fmt(state.balance);
-    document.getElementById('wg10-bet').textContent = state.isSkipping
+    document.getElementById('wg10-bal').textContent = 'Rs.' + fmt(state.balance);
+    document.getElementById('wg10-bet').textContent = state.waitingPattern
       ? 'WAIT'
-      : '₹' + fmt(state.pendingBet ? state.pendingBet.stake : currentStake());
+      : 'Rs.' + fmt(state.pendingBet ? state.pendingBet.stake : currentStake());
 
     const pnlEl = document.getElementById('wg10-pnl');
-    pnlEl.textContent = (state.pnl >= 0 ? '+₹' : '-₹') + fmt(Math.abs(state.pnl));
+    pnlEl.textContent = (state.pnl >= 0 ? '+Rs.' : '-Rs.') + fmt(Math.abs(state.pnl));
     pnlEl.style.color = state.pnl > 0 ? '#10b981' : state.pnl < 0 ? '#ef4444' : '#fff';
 
+    const poolTag = document.getElementById('wg10-pooltag');
     const lvlLbl = document.getElementById('wg10-lvllbl');
     const lvlVal = document.getElementById('wg10-lvl');
-    const rollTag = document.getElementById('wg10-rolltag');
 
-    if (state.isSkipping) {
+    if (state.waitingPattern) {
+      poolTag.textContent = 'WAIT: 3B/3S/SSBB/BBSS';
+      poolTag.style.color = '#fbbf24';
       lvlLbl.textContent = 'STATUS';
       lvlLbl.style.color = '#fbbf24';
-      lvlVal.textContent = 'SKIP';
+      lvlVal.textContent = `L${state.lossLevel + 1} WAIT`;
       lvlVal.style.color = '#fbbf24';
-      rollTag.textContent = '⏸️ CHOPPY WAIT';
-      rollTag.style.color = '#fbbf24';
-    } else if (state.winStreak > 0 && cfg.winBalPct > 0) {
-      lvlLbl.textContent = 'W-LVL';
-      lvlLbl.style.color = '#34d399';
-      lvlVal.textContent = `${state.winStreak}/${cfg.winLevels}`;
-      lvlVal.style.color = '#34d399';
-      rollTag.textContent = `WIN ${cfg.winBalPct}% CARRY`;
-      rollTag.style.color = '#34d399';
     } else {
-      lvlLbl.textContent = 'L-LVL';
+      poolTag.textContent = `POOL ${cfg.playPct}%: Rs.${fmt(state.sessionPool)}`;
+      poolTag.style.color = '#34d399';
+      lvlLbl.textContent = 'LEVEL';
       lvlLbl.style.color = '#94a3b8';
       lvlVal.textContent = `${state.lossLevel + 1}/${cfg.lossLevels}`;
       lvlVal.style.color = '#fff';
-      rollTag.textContent = cfg.winBalPct > 0 ? `CARRY ${cfg.winBalPct}%` : 'BASE MODE';
-      rollTag.style.color = '#94a3b8';
     }
 
     const startBtn = document.getElementById('wg10-start');
@@ -859,7 +878,7 @@
           <td>#${shortP(row.period)}</td>
           <td style="color:${row.pick === 'B' ? '#fbbf24' : '#38bdf8'};font-weight:700;">${row.pick}</td>
           <td>${row.resNum}(${row.resSize})</td>
-          <td>${row.isBet ? '₹' + fmt(row.stake) : 'SKIP'}</td>
+          <td>${row.isBet ? 'Rs.' + fmt(row.stake) : 'WAIT'}</td>
           <td class="${row.won ? 'wg10-win' : 'wg10-loss'}">${row.won ? 'WIN' : 'LOSS'}</td>
         </tr>
       `).join('');
@@ -875,11 +894,15 @@
 
     if (cfg.realMode) {
       const liveBal = scrapeBalance();
-      if (liveBal !== null) state.balance = liveBal;
+      if (liveBal !== null) {
+        const hadZero = state.balance <= 0;
+        state.balance = liveBal;
+        if (hadZero && state.lossLevel === 0) resetCyclePool();
+      }
     }
 
     const newest = allFound[0];
-    const h10 = allFound.slice(0, 10).reverse(); // chronological oldest -> newest
+    const h10 = allFound.slice(0, 10).reverse(); // oldest -> newest
     const targetPer = nextPeriod(newest.period);
     const secLeft = scrapeTimerSec();
 
@@ -895,25 +918,23 @@
           if (!b.real) state.balance = +(state.balance + b.stake + profit).toFixed(2);
           state.pnl = +(state.pnl + profit).toFixed(2);
           state.wins++;
-          state.lossLevel = 0;
 
-          if (cfg.winBalPct > 0) {
-            state.winStreak++;
-            if (state.winStreak >= cfg.winLevels) {
-              state.winStreak = 0;
-              showToast(`🎯 ${cfg.winLevels} Win Levels पूरे! प्रॉफिट लॉक → Base ₹${cfg.baseStake}`);
-            }
-          } else {
-            state.winStreak = 0;
-          }
+          // WINNING PAR CURRENT BALANCE PAR N-LEVEL RESET HOGA
+          resetCyclePool();
+          showToast(`WIN! Pool reset on Rs.${fmt(state.balance)} -> Rs.${fmt(state.sessionPool)}`);
         } else {
           state.pnl = +(state.pnl - b.stake).toFixed(2);
           state.losses++;
-          state.winStreak = 0;
           state.lossLevel++;
-          if (state.lossLevel >= cfg.lossLevels) {
-            state.lossLevel = 0;
-            stopBot(`⚠️ ${cfg.lossLevels} Loss Levels पूरे — Auto Stop`);
+          state.triggeredPick = null;
+
+          // 3 LEVEL TAK WINNING NAHI TO WAIT MODE ON
+          if (state.lossLevel === 3 && cfg.lossLevels > 3) {
+            state.waitingPattern = true;
+            showToast('3 Level Loss -> Waiting for 3B / 3S / SSBB / BBSS...');
+          } else if (state.lossLevel >= cfg.lossLevels) {
+            resetCyclePool();
+            stopBot(`${cfg.lossLevels} Levels pure — ${cfg.playPct}% Pool complete (Auto Stop)`);
           }
         }
         state.historyLog.unshift({
@@ -952,39 +973,59 @@
       state.lastPred = null;
     }
 
-    // 2. Analyze New Period Trend
+    // 2. Analyze New Period Trend & Check 3-Loss Pattern Trigger
     if (state.lastAnalyzedPeriod !== newest.period) {
       state.lastAnalyzedPeriod = newest.period;
+
+      // Check if in 3-Loss Pattern Wait Mode
+      if (state.waitingPattern) {
+        const trig = checkWaitTriggerPattern(h10);
+        if (trig) {
+          state.waitingPattern = false;
+          state.triggeredPick = trig.pick;
+          showToast(`Pattern Matched (${trig.label}) -> Resuming L${state.lossLevel + 1}!`);
+        }
+      }
+
       const res = analyze10Trend(h10);
-      state.isSkipping = !!res.shouldSkip;
-      state.lastPred = { period: targetPer, pick: res.pick, shouldSkip: !!res.shouldSkip };
+      const finalPick = state.triggeredPick ? state.triggeredPick : res.pick;
+      state.lastPred = { period: targetPer, pick: finalPick, blocked: state.waitingPattern };
 
       document.getElementById('wg10-strip').innerHTML = h10.map(item =>
         `<div class="wg10-chip ${item.size}"><span>${item.size}</span><small>${item.num}</small></div>`
       ).join('');
 
       document.getElementById('wg10-ratio').textContent = `${res.bCount}B/${res.sCount}S`;
-      document.getElementById('wg10-tname').textContent = res.trend;
-      document.getElementById('wg10-tdesc').textContent = res.detail;
+
+      if (state.waitingPattern) {
+        document.getElementById('wg10-tname').textContent = 'WAIT: 3B / 3S / SSBB / BBSS';
+        document.getElementById('wg10-tdesc').textContent = '3 Level loss ke baad pattern milne par Level 4 lagega';
+      } else if (state.triggeredPick) {
+        document.getElementById('wg10-tname').textContent = `LOCKED: ${finalPick === 'B' ? 'BIG' : 'SMALL'} (Pattern Hit)`;
+        document.getElementById('wg10-tdesc').textContent = res.detail;
+      } else {
+        document.getElementById('wg10-tname').textContent = res.trend;
+        document.getElementById('wg10-tdesc').textContent = res.detail;
+      }
 
       const pickEl = document.getElementById('wg10-pick');
-      pickEl.textContent = res.pick === 'B' ? 'BIG' : 'SMALL';
-      pickEl.className = 'wg10-pick ' + res.pick;
+      pickEl.textContent = finalPick === 'B' ? 'BIG' : 'SMALL';
+      pickEl.className = 'wg10-pick ' + finalPick;
 
       const pillEl = document.getElementById('wg10-pill');
-      pillEl.textContent = res.shouldSkip ? '⏸' : res.pick;
-      pillEl.style.color = res.shouldSkip ? '#fbbf24' : (res.pick === 'B' ? '#fbbf24' : '#38bdf8');
+      pillEl.textContent = state.waitingPattern ? 'W' : finalPick;
+      pillEl.style.color = state.waitingPattern ? '#fbbf24' : (finalPick === 'B' ? '#fbbf24' : '#38bdf8');
 
-      document.getElementById('wg10-conf').textContent = res.shouldSkip ? 'WAIT' : (res.conf + '%');
+      document.getElementById('wg10-conf').textContent = state.waitingPattern ? 'HOLD' : (res.conf + '%');
 
       if (state.running && state.pnl >= cfg.targetProfit) {
-        stopBot(`🎯 Target ₹${fmt(cfg.targetProfit)} पूरा — Auto Stop!`);
+        stopBot(`Target Rs.${fmt(cfg.targetProfit)} pura — Auto Stop!`);
       }
     }
 
-    // 3. Auto-Bet Trigger (10s elapsed, >7s remaining, and not in Choppy Skip mode)
+    // 3. Auto-Bet Trigger (10s elapsed, >7s remaining, and NOT in pattern wait)
     const elapsed = cfg.roundSec - secLeft;
-    if (state.running && state.lastPred && !state.lastPred.shouldSkip && !state.pendingBet && elapsed >= 10 && secLeft > 7) {
+    if (state.running && state.lastPred && !state.lastPred.blocked && !state.pendingBet && elapsed >= 10 && secLeft > 7) {
       placeBet(targetPer, state.lastPred.pick, false);
     }
 
@@ -1008,7 +1049,7 @@
       if (root) root.classList.toggle('as-hidden', hidden);
     },
     start: () => startBot(),
-    stop: () => stopBot('■ Auto Bot Stopped'),
+    stop: () => stopBot('Auto Bot Stopped'),
     betOnce: () => {
       if (state.lastPred && (!state.pendingBet || state.pendingBet.period !== state.lastPred.period)) {
         placeBet(state.lastPred.period, state.lastPred.pick, true);
