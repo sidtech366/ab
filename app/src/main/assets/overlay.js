@@ -1,7 +1,8 @@
 /*
  * VIP Auto Bot – Android WebView Overlay
  * Features:
- *   - 10-Period Trend AI (Straight / Opposite / SSBB->B / BBSS->S)
+ *   - Default: 10-Period Trend AI (Straight / Opposite / SSBB->B / BBSS->S)
+ *   - Toggle Button "SUM": (Target Period Last Digit + 5th Last Result Digit) -> Single Digit -> B (5-9) / S (0-4)
  *   - Playing Amount % Distributed Across N Levels (Resets on Current Balance after every WIN)
  *   - 3-Loss Pattern Wait (Waits for 3+ B, 3+ S, SSBB->B, or BBSS->S before Level 4)
  *   - Compact 248px UI + Live History Table
@@ -21,6 +22,7 @@
 
   const DEFAULTS = {
     realMode: true,       // true = Real DOM Clicks, false = Virtual Sim Test
+    predMode: 'trend',    // 'trend' (default old logic) | 'sum' (Period Last + 5th Result)
     playPct: 50,          // % of current balance to distribute across levels
     lossLevels: 5,        // Total levels for the playing amount distribution
     mult: 2,              // 2 = 2X Martingale, 3 = 3X Level
@@ -51,6 +53,8 @@
   }
 
   let cfg = loadCfg();
+  if (cfg.predMode !== 'sum' && cfg.predMode !== 'trend') cfg.predMode = 'trend';
+
   let root = null;
   let minimized = false;
   let hidden = false;
@@ -71,6 +75,8 @@
     pendingBet: null,     // { period, pick, stake, real }
     lastPred: null,       // { period, pick, blocked }
     lastAnalyzedPeriod: null,
+    lastH10: [],          // Cached latest 10 periods (oldest -> newest)
+    lastTargetPer: null,  // Cached target period string
     historyLog: [],       // [{ period, pick, resNum, resSize, stake, won, isBet }]
   };
 
@@ -93,8 +99,15 @@
     catch (e) { return String(a) >= String(b); }
   }
 
+  function singleDigit(num) {
+    let s = Math.abs(Math.floor(Number(num) || 0));
+    while (s >= 10) {
+      s = String(s).split('').reduce((a, d) => a + Number(d), 0);
+    }
+    return s;
+  }
+
   /* ===================== LEVEL DISTRIBUTION ENGINE ===================== */
-  // Distributes `pool` across `levels` using geometric multiplier `mult`
   function getLevelPlan(pool, levels, mult) {
     const safePool = Math.max(0, Number(pool) || 0);
     const L = Math.max(1, Math.floor(Number(levels) || 5));
@@ -188,12 +201,7 @@
     return cfg.roundSec - (Math.floor(Date.now() / 1000) % cfg.roundSec);
   }
 
-  /* ================= 2. 10-PERIOD TREND & PATTERN ENGINE ================= */
-  // Checks the 4 specific trigger patterns:
-  // 1) Minimum 3 continuous B -> 'B'
-  // 2) Minimum 3 continuous S -> 'S'
-  // 3) SSBB -> 'B'
-  // 4) BBSS -> 'S'
+  /* ================= 2. TREND & SUM PREDICTION ENGINES ================= */
   function checkWaitTriggerPattern(history10) {
     const n = history10.length;
     if (n < 3) return null;
@@ -209,11 +217,55 @@
     return null;
   }
 
+  // NEW: (Target Period Last Digit + 5th Last Result Digit) -> Single Digit -> B (5-9) / S (0-4)
+  function analyzeSumLogic(history10, targetPer) {
+    const n = history10.length;
+    const seq = history10.map(x => x.size);
+    const bCount = seq.filter(x => x === 'B').length;
+    const sCount = n - bCount;
+
+    if (n < 5) {
+      const fallback = n ? history10[n - 1].size : 'B';
+      return {
+        pick: fallback,
+        trend: 'SUM: डेटा स्कैन हो रहा है...',
+        detail: `5वाँ रिज़ल्ट चाहिए (अभी ${n}/5 मिले हैं)`,
+        badgeText: 'WAIT',
+        bCount,
+        sCount,
+        fifthIndex: -1,
+      };
+    }
+
+    const pDigits = String(targetPer || '').replace(/\D/g, '');
+    const pLast = pDigits ? Number(pDigits.slice(-1)) : 0;
+    const fifthIndex = n - 5; // h10 is oldest -> newest, so n-5 is exact 5th last result
+    const fifthItem = history10[fifthIndex];
+    const fifthNum = Number(fifthItem.num);
+
+    const rawSum = pLast + fifthNum;
+    const single = singleDigit(rawSum);
+    const pick = single >= 5 ? 'B' : 'S';
+    const sideLabel = pick === 'B' ? 'BIG' : 'SMALL';
+    const eqText = rawSum >= 10 ? `${pLast}+${fifthNum}=${rawSum}→${single}` : `${pLast}+${fifthNum}=${single}`;
+
+    return {
+      pick,
+      trend: `➕ SUM (${eqText}) → ${sideLabel}`,
+      detail: `पीरियड #${shortP(targetPer)}(${pLast}) + 5th #${shortP(fifthItem.period)}(${fifthNum}) = सिंगल ${single}`,
+      badgeText: `SUM: ${single}`,
+      bCount,
+      sCount,
+      fifthIndex,
+    };
+  }
+
+  // DEFAULT: Existing 10-Period Trend Logic
   function analyze10Trend(history10) {
     const n = history10.length;
     if (n < 4) {
       const last = n ? history10[n - 1].size : 'B';
-      return { pick: last, trend: 'Scanning...', detail: '10 period data load ho raha hai', conf: 55, bCount: 0, sCount: 0 };
+      return { pick: last, trend: 'Scanning...', detail: '10 period data load ho raha hai', badgeText: '55%', bCount: 0, sCount: 0, fifthIndex: -1 };
     }
 
     const seq = history10.map(x => x.size);
@@ -225,7 +277,6 @@
     const opp = last === 'B' ? 'S' : 'B';
     const tail4 = seq.slice(-4).join('');
 
-    // Recency-weighted score (newest 5 get 2x weight)
     let bScore = 0, sScore = 0;
     for (let i = 0; i < n; i++) {
       const w = i >= n - 5 ? 2 : 1;
@@ -244,15 +295,13 @@
       else break;
     }
 
-    // --- RULE 1: Explicit SSBB -> B and BBSS -> S Rule ---
     if (tail4 === 'SSBB') {
       return {
         pick: 'B',
         trend: 'SSBB Pattern -> BIG',
         detail: 'Last 4 SSBB bana hai — BIG pakad kar chal rahe hain',
-        conf: 82,
-        bCount,
-        sCount,
+        badgeText: '82%',
+        bCount, sCount, fifthIndex: -1,
       };
     }
     if (tail4 === 'BBSS') {
@@ -260,57 +309,48 @@
         pick: 'S',
         trend: 'BBSS Pattern -> SMALL',
         detail: 'Last 4 BBSS bana hai — SMALL pakad kar chal rahe hain',
-        conf: 82,
-        bCount,
-        sCount,
+        badgeText: '82%',
+        bCount, sCount, fifthIndex: -1,
       };
     }
 
-    // --- RULE 2: Extreme Streak Exhaustion (7+ in a row -> Reversal) ---
     if (tailStreak >= 7) {
       return {
         pick: opp,
         trend: `Reversal (${tailStreak}x Streak)`,
         detail: `Lagatar ${tailStreak} round ek side — ab opposite shift`,
-        conf: 78,
-        bCount,
-        sCount,
+        badgeText: '78%',
+        bCount, sCount, fifthIndex: -1,
       };
     }
 
-    // --- RULE 3: Straight Chale to Straight (2x to 6x continuous streak) ---
     if (tailStreak >= 2 && tailStreak <= 6) {
       return {
         pick: last,
         trend: `Straight (${tailStreak}x ${last === 'B' ? 'BIG' : 'SMALL'})`,
         detail: `Straight trend chal raha hai — ${last === 'B' ? 'BIG' : 'SMALL'} continue`,
-        conf: Math.min(86, 68 + tailStreak * 3),
-        bCount,
-        sCount,
+        badgeText: Math.min(86, 68 + tailStreak * 3) + '%',
+        bCount, sCount, fifthIndex: -1,
       };
     }
 
-    // --- RULE 4: Opposite Chale to Opposite (Zig-Zag / Alternation) ---
     if (last !== prev1 && prev1 !== prev2) {
       return {
         pick: opp,
         trend: `Opposite Zig-Zag (${flips}/9 Flips)`,
         detail: `Opposite pattern chal raha hai — next ${opp === 'B' ? 'BIG' : 'SMALL'}`,
-        conf: Math.min(82, 65 + flips * 2),
-        bCount,
-        sCount,
+        badgeText: Math.min(82, 65 + flips * 2) + '%',
+        bCount, sCount, fifthIndex: -1,
       };
     }
 
-    // --- RULE 5: 10-Period Recency Momentum ---
     if (bScore >= sScore + 2) {
       return {
         pick: 'B',
         trend: `BIG Trend (${bCount}B/${sCount}S)`,
         detail: 'Last 10 periods mein BIG momentum strong hai',
-        conf: 72,
-        bCount,
-        sCount,
+        badgeText: '72%',
+        bCount, sCount, fifthIndex: -1,
       };
     }
     if (sScore >= bScore + 2) {
@@ -318,9 +358,8 @@
         pick: 'S',
         trend: `SMALL Trend (${bCount}B/${sCount}S)`,
         detail: 'Last 10 periods mein SMALL momentum strong hai',
-        conf: 72,
-        bCount,
-        sCount,
+        badgeText: '72%',
+        bCount, sCount, fifthIndex: -1,
       };
     }
 
@@ -330,10 +369,64 @@
       pick: momPick,
       trend: `Wave (${bCount}B : ${sCount}S)`,
       detail: `Recent momentum ke hisab se ${momPick === 'B' ? 'BIG' : 'SMALL'}`,
-      conf: 65,
-      bCount,
-      sCount,
+      badgeText: '65%',
+      bCount, sCount, fifthIndex: -1,
     };
+  }
+
+  function applyPredictionUI(h10, targetPer, updateLastPred) {
+    if (!root || !h10 || !h10.length || !targetPer) return;
+
+    const isSumMode = cfg.predMode === 'sum';
+    const res = isSumMode ? analyzeSumLogic(h10, targetPer) : analyze10Trend(h10);
+    const finalPick = (!isSumMode && state.triggeredPick) ? state.triggeredPick : res.pick;
+
+    if (updateLastPred) {
+      state.lastPred = { period: targetPer, pick: finalPick, blocked: state.waitingPattern };
+    }
+
+    const stripEl = document.getElementById('wg10-strip');
+    if (stripEl) {
+      stripEl.innerHTML = h10.map((item, idx) =>
+        `<div class="wg10-chip ${item.size}${idx === res.fifthIndex ? ' fifth' : ''}"><span>${item.size}</span><small>${item.num}</small></div>`
+      ).join('');
+    }
+
+    const ratioEl = document.getElementById('wg10-ratio');
+    if (ratioEl) ratioEl.textContent = isSumMode ? 'MODE: SUM' : `${res.bCount}B/${res.sCount}S`;
+
+    const tName = document.getElementById('wg10-tname');
+    const tDesc = document.getElementById('wg10-tdesc');
+    if (tName && tDesc) {
+      if (state.waitingPattern) {
+        tName.textContent = isSumMode ? `WAIT (3L) · ${res.trend}` : 'WAIT: 3B / 3S / SSBB / BBSS';
+        tDesc.textContent = isSumMode ? res.detail : '3 Level loss ke baad pattern milne par Level 4 lagega';
+      } else if (!isSumMode && state.triggeredPick) {
+        tName.textContent = `LOCKED: ${finalPick === 'B' ? 'BIG' : 'SMALL'} (Pattern Hit)`;
+        tDesc.textContent = res.detail;
+      } else {
+        tName.textContent = res.trend;
+        tDesc.textContent = res.detail;
+      }
+    }
+
+    const pickEl = document.getElementById('wg10-pick');
+    if (pickEl) {
+      pickEl.textContent = finalPick === 'B' ? 'BIG' : 'SMALL';
+      pickEl.className = 'wg10-pick ' + finalPick;
+    }
+
+    const pillEl = document.getElementById('wg10-pill');
+    if (pillEl) {
+      pillEl.textContent = state.waitingPattern ? 'W' : finalPick;
+      pillEl.style.color = state.waitingPattern ? '#fbbf24' : (finalPick === 'B' ? '#fbbf24' : '#38bdf8');
+    }
+
+    const confEl = document.getElementById('wg10-conf');
+    if (confEl) {
+      confEl.textContent = state.waitingPattern ? 'HOLD' : res.badgeText;
+      confEl.style.color = state.waitingPattern ? '#fbbf24' : (isSumMode ? '#fde68a' : '#10b981');
+    }
   }
 
   /* ===================== 3. VUE / VANT AUTO CLICKER ===================== */
@@ -443,7 +536,7 @@
     if (state.lossLevel === 0) resetCyclePool();
     state.running = true;
     keepAwake(true);
-    showToast(`Auto Bot Started (${cfg.playPct}% Pool -> ${cfg.lossLevels} Levels)`);
+    showToast(`Auto Bot Started (${cfg.predMode === 'sum' ? 'SUM' : '10P TREND'})`);
     renderUI();
   }
 
@@ -517,13 +610,14 @@
         }
         .wg10-chip.B { background: rgba(245, 158, 11, 0.22); border: 1px solid #f59e0b; color: #fbbf24; }
         .wg10-chip.S { background: rgba(56, 189, 248, 0.22); border: 1px solid #38bdf8; color: #7dd3fc; }
+        .wg10-chip.fifth { box-shadow: 0 0 0 1.5px #10b981; border-color: #10b981 !important; }
         .wg10-chip small { font-size: 7px; opacity: 0.85; line-height: 1; }
         .wg10-trendbox {
           background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.08);
           border-radius: 7px; padding: 4px 6px; margin-bottom: 5px;
         }
         .wg10-tname { font-size: 10px; font-weight: 800; color: #34d399; margin-bottom: 1px; }
-        .wg10-tdesc { font-size: 9px; color: #cbd5e1; line-height: 1.2; }
+        .wg10-tdesc { font-size: 8.8px; color: #cbd5e1; line-height: 1.25; }
         .wg10-pred {
           display: flex; align-items: center; justify-content: space-between;
           background: rgba(15, 23, 42, 0.9); border: 1px solid rgba(255,255,255,0.12);
@@ -541,15 +635,17 @@
         }
         .wg10-st small { display: block; font-size: 7.5px; color: #94a3b8; }
         .wg10-st b { font-size: 9.5px; color: #fff; }
-        .wg10-btns { display: flex; gap: 4px; margin-bottom: 5px; }
+        .wg10-btns { display: flex; gap: 3px; margin-bottom: 5px; }
         .wg10-btn {
-          flex: 1; padding: 5px 4px; border-radius: 6px; border: none;
-          font-size: 9.5px; font-weight: 800; cursor: pointer; color: #fff;
+          flex: 1.2; padding: 5px 2px; border-radius: 6px; border: none;
+          font-size: 9px; font-weight: 800; cursor: pointer; color: #fff; white-space: nowrap;
         }
         .wg10-btn.start { background: linear-gradient(135deg, #10b981, #059669); }
         .wg10-btn.stop { background: linear-gradient(135deg, #ef4444, #dc2626); }
-        .wg10-btn.once { background: #1e293b; border: 1px solid #38bdf8; color: #38bdf8; flex: 0.75; }
-        .wg10-btn.icon { background: #1e293b; border: 1px solid rgba(255,255,255,0.15); flex: 0.32; }
+        .wg10-btn.once { background: #1e293b; border: 1px solid #38bdf8; color: #38bdf8; flex: 0.78; }
+        .wg10-btn.sum-off { background: #1e293b; border: 1px solid #f59e0b; color: #fbbf24; flex: 0.85; }
+        .wg10-btn.sum-on { background: linear-gradient(135deg, #f59e0b, #d97706); border: 1px solid #fde68a; color: #0f172a; flex: 0.85; }
+        .wg10-btn.icon { background: #1e293b; border: 1px solid rgba(255,255,255,0.15); flex: 0.42; }
         .wg10-cfg {
           background: rgba(15, 23, 42, 0.96); border: 1px solid rgba(245,158,11,0.35);
           border-radius: 7px; padding: 6px; margin-bottom: 5px; display: none;
@@ -646,6 +742,7 @@
           <div class="wg10-btns">
             <button class="wg10-btn start" id="wg10-start">▶ START</button>
             <button class="wg10-btn once" id="wg10-once">ONCE</button>
+            <button class="wg10-btn ${cfg.predMode === 'sum' ? 'sum-on' : 'sum-off'}" id="wg10-sumbtn" title="Period Last Digit + 5th Result Sum">SUM</button>
             <button class="wg10-btn icon" id="wg10-cfgbtn" title="Level Setup">⚙</button>
             <button class="wg10-btn icon" id="wg10-histbtn" title="History">📋</button>
           </div>
@@ -738,6 +835,24 @@
         return showToast('Pehle se bet lagi hai');
       }
       placeBet(state.lastPred.period, state.lastPred.pick, true);
+    });
+
+    document.getElementById('wg10-sumbtn').addEventListener('click', () => {
+      cfg.predMode = cfg.predMode === 'sum' ? 'trend' : 'sum';
+      state.triggeredPick = null;
+      saveCfg(cfg);
+
+      const hasActiveBetOnCurrent = state.pendingBet && state.pendingBet.period === state.lastTargetPer;
+      if (state.lastH10.length > 0 && state.lastTargetPer) {
+        applyPredictionUI(state.lastH10, state.lastTargetPer, !hasActiveBetOnCurrent);
+      }
+
+      if (cfg.predMode === 'sum') {
+        showToast(hasActiveBetOnCurrent ? 'SUM ON (बेट के बाद लागू होगा)' : '➕ SUM मोड चालू (Period + 5th Result)');
+      } else {
+        showToast('📊 पुराना 10P Trend मोड चालू');
+      }
+      renderUI();
     });
 
     document.getElementById('wg10-cfgbtn').addEventListener('click', () => {
@@ -834,6 +949,13 @@
     modeEl.textContent = cfg.realMode ? 'REAL' : 'SIM';
     modeEl.className = 'wg10-mode ' + (cfg.realMode ? 'real' : 'sim');
 
+    const sumBtn = document.getElementById('wg10-sumbtn');
+    if (sumBtn) {
+      const isSum = cfg.predMode === 'sum';
+      sumBtn.className = 'wg10-btn ' + (isSum ? 'sum-on' : 'sum-off');
+      sumBtn.textContent = isSum ? 'SUM ✓' : 'SUM';
+    }
+
     document.getElementById('wg10-bal').textContent = 'Rs.' + fmt(state.balance);
     document.getElementById('wg10-bet').textContent = state.waitingPattern
       ? 'WAIT'
@@ -906,6 +1028,9 @@
     const targetPer = nextPeriod(newest.period);
     const secLeft = scrapeTimerSec();
 
+    state.lastH10 = h10;
+    state.lastTargetPer = targetPer;
+
     // 1. Settle Active Bet OR Passive Prediction
     let settled = false;
     if (state.pendingBet && gtePeriod(newest.period, state.pendingBet.period)) {
@@ -919,7 +1044,6 @@
           state.pnl = +(state.pnl + profit).toFixed(2);
           state.wins++;
 
-          // WINNING PAR CURRENT BALANCE PAR N-LEVEL RESET HOGA
           resetCyclePool();
           showToast(`WIN! Pool reset on Rs.${fmt(state.balance)} -> Rs.${fmt(state.sessionPool)}`);
         } else {
@@ -928,7 +1052,6 @@
           state.lossLevel++;
           state.triggeredPick = null;
 
-          // 3 LEVEL TAK WINNING NAHI TO WAIT MODE ON
           if (state.lossLevel === 3 && cfg.lossLevels > 3) {
             state.waitingPattern = true;
             showToast('3 Level Loss -> Waiting for 3B / 3S / SSBB / BBSS...');
@@ -973,50 +1096,20 @@
       state.lastPred = null;
     }
 
-    // 2. Analyze New Period Trend & Check 3-Loss Pattern Trigger
+    // 2. Analyze New Period Prediction
     if (state.lastAnalyzedPeriod !== newest.period) {
       state.lastAnalyzedPeriod = newest.period;
 
-      // Check if in 3-Loss Pattern Wait Mode
       if (state.waitingPattern) {
         const trig = checkWaitTriggerPattern(h10);
         if (trig) {
           state.waitingPattern = false;
-          state.triggeredPick = trig.pick;
+          state.triggeredPick = cfg.predMode === 'trend' ? trig.pick : null;
           showToast(`Pattern Matched (${trig.label}) -> Resuming L${state.lossLevel + 1}!`);
         }
       }
 
-      const res = analyze10Trend(h10);
-      const finalPick = state.triggeredPick ? state.triggeredPick : res.pick;
-      state.lastPred = { period: targetPer, pick: finalPick, blocked: state.waitingPattern };
-
-      document.getElementById('wg10-strip').innerHTML = h10.map(item =>
-        `<div class="wg10-chip ${item.size}"><span>${item.size}</span><small>${item.num}</small></div>`
-      ).join('');
-
-      document.getElementById('wg10-ratio').textContent = `${res.bCount}B/${res.sCount}S`;
-
-      if (state.waitingPattern) {
-        document.getElementById('wg10-tname').textContent = 'WAIT: 3B / 3S / SSBB / BBSS';
-        document.getElementById('wg10-tdesc').textContent = '3 Level loss ke baad pattern milne par Level 4 lagega';
-      } else if (state.triggeredPick) {
-        document.getElementById('wg10-tname').textContent = `LOCKED: ${finalPick === 'B' ? 'BIG' : 'SMALL'} (Pattern Hit)`;
-        document.getElementById('wg10-tdesc').textContent = res.detail;
-      } else {
-        document.getElementById('wg10-tname').textContent = res.trend;
-        document.getElementById('wg10-tdesc').textContent = res.detail;
-      }
-
-      const pickEl = document.getElementById('wg10-pick');
-      pickEl.textContent = finalPick === 'B' ? 'BIG' : 'SMALL';
-      pickEl.className = 'wg10-pick ' + finalPick;
-
-      const pillEl = document.getElementById('wg10-pill');
-      pillEl.textContent = state.waitingPattern ? 'W' : finalPick;
-      pillEl.style.color = state.waitingPattern ? '#fbbf24' : (finalPick === 'B' ? '#fbbf24' : '#38bdf8');
-
-      document.getElementById('wg10-conf').textContent = state.waitingPattern ? 'HOLD' : (res.conf + '%');
+      applyPredictionUI(h10, targetPer, true);
 
       if (state.running && state.pnl >= cfg.targetProfit) {
         stopBot(`Target Rs.${fmt(cfg.targetProfit)} pura — Auto Stop!`);
