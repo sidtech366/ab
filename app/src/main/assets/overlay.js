@@ -1,5 +1,5 @@
 /*
- * APEX 3D AI – Dual-Confirm (Predictor + Random Match), Custom Levels & Multi-Game URL Console
+ * APEX 3D AI – Dual-Confirm (Predictor + Random 5s Bubble Match), Custom Levels & Multi-Game URL Console
  * Public API: window.ASOverlay.{togglePanel, start, stop, betOnce, setSource, _remount}
  */
 (function () {
@@ -13,10 +13,13 @@
   /* ============================ Config & Storage ============================ */
   const MAX_HISTORY = 200;
   const PAYOUT = 0.96;
-  const RAND_START_ELAPSED = 2;    // Random check starts 2s into round
-  const RAND_MIN_SEC_LEFT = 9;     // Don't click Random if <=9s left
-  const BET_MIN_ELAPSED = 8;       // Earliest auto-bet after match
-  const CUTOFF_SEC = 5;            // Never click confirm at <=5s
+  const RAND_START_ELAPSED = 2;     // Click Random 2s into round
+  const RAND_BUBBLE_MS = 5000;      // Wait full 5 seconds for Random bubbling before reading
+  const RAND_POLL_TRIES = 18;       // Extra ~3.6s poll window after 5s in case popup lags
+  const RAND_MIN_SEC_LEFT = 13;     // Auto-scan needs >=13s left (5s bubble + read + bet window)
+  const RAND_MANUAL_MIN_LEFT = 7;   // Manual tap allowed down to 7s left
+  const BET_MIN_ELAPSED = 10;       // Earliest auto-bet trigger (10s elapsed)
+  const CUTOFF_SEC = 5;             // Never click confirm at <=5s
 
   const LS_CFG = 'as_3d_cfg_v2';
   const LS_POS = 'as_3d_pos_v1';
@@ -116,6 +119,7 @@
     predReady: false,
     randPeriod: null,
     randStatus: 'idle',   // 'idle' | 'checking' | 'done' | 'error'
+    randCountdown: 0,     // 5..1 during bubbling wait
     randNum: null,
     randPick: null,       // 'B' | 'S' | null
     confirmPick: null,    // 'B' | 'S' | null (only non-null when predPick === randPick)
@@ -197,7 +201,6 @@
     const paidCount = useHold ? L - 1 : L;
     const safePool = Math.max(0, Number(pool) || 0);
 
-    // Avoid float overflow when user picks high level count (e.g., 25+ levels)
     const weights = [];
     let wSum = 0;
     for (let i = 0; i < paidCount; i++) {
@@ -318,7 +321,7 @@
     return { ready: true, pick };
   }
 
-  /* ================= Random Button Auto-Scan & Cancel ================= */
+  /* ================= Random Button Auto-Scan (5s Bubble Wait) ================= */
   function findRandomBtn() {
     const scope = appScope();
     if (!scope) return null;
@@ -342,7 +345,7 @@
       const p = popups[i];
       if (!isVisible(p)) continue;
       const txt = p.innerText || '';
-      if (/Select\s+[0-9]/i.test(txt) || /Total\s+amount/i.test(txt) || /Cancel/i.test(txt)) {
+      if (/Select\s*[0-9]/i.test(txt) || /Total\s+amount/i.test(txt) || /Cancel/i.test(txt)) {
         return p;
       }
     }
@@ -351,17 +354,16 @@
 
   function readSelectDigitFromPopup(popupEl) {
     if (popupEl) {
-      const m = (popupEl.innerText || '').match(/\bSelect\s+([0-9])\b/i);
+      const m = (popupEl.innerText || '').match(/\bSelect\s*([0-9])\b/i);
       if (m) return parseInt(m[1], 10);
     }
-    // Fallback scan for visible text node matching "Select X"
     const nodes = document.querySelectorAll('div, span, p');
     for (let i = 0; i < nodes.length; i++) {
       const el = nodes[i];
       if (!isVisible(el)) continue;
       const t = (el.innerText || '').trim();
       if (t.length <= 16) {
-        const m = t.match(/^Select\s+([0-9])$/i);
+        const m = t.match(/^Select\s*([0-9])$/i);
         if (m) return parseInt(m[1], 10);
       }
     }
@@ -418,7 +420,7 @@
     if (!isManual && state.randPeriod === targetPer && (state.randStatus === 'checking' || state.randStatus === 'done' || state.randStatus === 'error')) {
       return false;
     }
-    if (scrapeTimerSec() <= (isManual ? 6 : RAND_MIN_SEC_LEFT)) {
+    if (scrapeTimerSec() <= (isManual ? RAND_MANUAL_MIN_LEFT : RAND_MIN_SEC_LEFT)) {
       if (isManual) showToast('Low time for Random');
       return false;
     }
@@ -432,22 +434,42 @@
     state.uiBusy = true;
     state.randPeriod = targetPer;
     state.randStatus = 'checking';
+    state.randCountdown = Math.ceil(RAND_BUBBLE_MS / 1000);
     state.randNum = null;
     state.randPick = null;
     state.confirmPick = null;
     renderUI();
 
     try {
-      // If a leftover popup is already open showing Select X, close first
       if (findActivePopup()) await closeGamePopup();
 
       randBtn.click();
+      showToast('Random bubbling (5s)...');
 
-      // Poll up to 4.8s because Random runs a quick digit animation before opening popup
+      // Wait full 5 seconds (wall-clock accurate) without reading mid-animation digits
+      const bubbleStart = Date.now();
+      while (true) {
+        const spent = Date.now() - bubbleStart;
+        if (spent >= RAND_BUBBLE_MS) break;
+        const remSec = Math.ceil((RAND_BUBBLE_MS - spent) / 1000);
+        if (state.randCountdown !== remSec) {
+          state.randCountdown = remSec;
+          renderUI();
+        }
+        await sleep(Math.min(200, RAND_BUBBLE_MS - spent));
+        if (state.lastTargetPer && state.lastTargetPer !== targetPer) {
+          await closeGamePopup();
+          return false;
+        }
+      }
+
+      state.randCountdown = 0;
+      renderUI();
+
+      // After full 5s bubbling completes, read final "Select X" popup (poll up to ~3.6s if lagging)
       let digit = null;
       let popEl = null;
-      for (let i = 0; i < 24; i++) {
-        await sleep(200);
+      for (let i = 0; i < RAND_POLL_TRIES; i++) {
         if (state.lastTargetPer && state.lastTargetPer !== targetPer) {
           await closeGamePopup();
           return false;
@@ -455,6 +477,7 @@
         popEl = findActivePopup();
         digit = readSelectDigitFromPopup(popEl);
         if (digit !== null) break;
+        await sleep(200);
       }
 
       if (digit === null) {
@@ -464,7 +487,7 @@
         return false;
       }
 
-      // Close popup cleanly so we don't bet on the raw number
+      // Close popup cleanly so no raw number bet gets placed
       await sleep(260);
       await closeGamePopup();
 
@@ -486,6 +509,7 @@
       state.randStatus = 'error';
       return false;
     } finally {
+      state.randCountdown = 0;
       state.uiBusy = false;
       renderUI();
     }
@@ -498,8 +522,9 @@
     try {
       if (!isManual) {
         const leftNow = scrapeTimerSec();
-        if (leftNow > 11) {
-          const waitMs = randMs(1200, Math.min(3500, (leftNow - 8) * 1000));
+        if (leftNow > 12) {
+          const maxDelay = Math.min(5000, (leftNow - 9) * 1000);
+          const waitMs = maxDelay > 2000 ? randMs(2000, maxDelay) : Math.max(500, maxDelay);
           showToast(`Wait ${(waitMs / 1000).toFixed(1)}s...`);
           await sleep(waitMs);
         }
@@ -512,7 +537,6 @@
         return false;
       }
 
-      // Ensure no Random popup is left open
       if (findActivePopup()) await closeGamePopup();
 
       const scope = appScope();
@@ -880,7 +904,7 @@
       }
       .nx-dbox b.B { color: #fbbf24; }
       .nx-dbox b.S { color: #38bdf8; }
-      .nx-dbox b.chk { color: #fde68a; font-size: 9.5px; }
+      .nx-dbox b.chk { color: #fde68a; font-size: 9px; }
       .nx-mid {
         height: 22px; border-radius: 50%;
         display: flex; align-items: center; justify-content: center;
@@ -1146,7 +1170,7 @@
               <b id="nx-pred-val">—</b>
             </div>
             <div class="nx-mid" id="nx-match-ico">?</div>
-            <div class="nx-dbox rand-btn" id="nx-rand-box" title="Tap to scan Random">
+            <div class="nx-dbox rand-btn" id="nx-rand-box" title="Tap to scan Random (5s)">
               <small>RAND ↻</small>
               <b id="nx-rand-val">—</b>
             </div>
@@ -1347,7 +1371,7 @@
         return showToast('Already placed');
       }
       if (state.randStatus !== 'done' || state.randPeriod !== state.lastTargetPer) {
-        showToast('Checking Random first...');
+        showToast('Checking Random (5s)...');
         triggerRandomCheck(state.lastTargetPer, true);
         return;
       }
@@ -1555,7 +1579,7 @@
 
     const randEl = document.getElementById('nx-rand-val');
     if (state.randStatus === 'checking') {
-      randEl.textContent = 'SCAN...';
+      randEl.textContent = state.randCountdown > 0 ? `BUBBLE ${state.randCountdown}s` : 'READ...';
       randEl.className = 'chk';
     } else if (state.randStatus === 'done' && state.randPick) {
       randEl.textContent = `${state.randPick === 'B' ? 'BIG' : 'SMALL'} (${state.randNum})`;
@@ -1623,9 +1647,18 @@
       orb.className = 'nx-orb idle'; orb.textContent = '–';
       orbSh.className = 'nx-orb-shadow idle';
       miniOrb.className = 'nx-mini-orb idle'; miniOrb.textContent = '–';
-      tag.className = 'nx-sig-tag sync'; tag.textContent = state.randStatus === 'checking' ? 'SCANNING' : 'CHECKING';
+      if (state.randStatus === 'checking') {
+        tag.className = 'nx-sig-tag hold';
+        tag.textContent = state.randCountdown > 0 ? `BUBBLING ${state.randCountdown}s` : 'READING';
+        sub.textContent = state.randCountdown > 0
+          ? `Reading after ${state.randCountdown}s...`
+          : 'Reading Random result...';
+      } else {
+        tag.className = 'nx-sig-tag sync';
+        tag.textContent = 'CHECKING';
+        sub.textContent = cfg.randAutoScan ? 'Waiting for Random match...' : 'Tap RAND to check match';
+      }
       word.className = 'nx-sig-word idle'; word.textContent = 'WAIT';
-      sub.textContent = cfg.randAutoScan ? 'Waiting for Random match...' : 'Tap RAND to check match';
     }
 
     // Dynamic Level LED Rail
@@ -1800,6 +1833,7 @@
       state.predPick = sig.pick;
       state.randPeriod = null;
       state.randStatus = 'idle';
+      state.randCountdown = 0;
       state.randNum = null;
       state.randPick = null;
       state.confirmPick = null;
@@ -1818,7 +1852,7 @@
       }
     }
 
-    // 4. Auto-Click Random Button once per period (before betting window)
+    // 4. Auto-Click Random Button once per period (5s bubble wait built-in)
     if (
       cfg.randAutoScan &&
       state.predReady &&
