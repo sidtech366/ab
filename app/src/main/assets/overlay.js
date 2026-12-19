@@ -1,5 +1,5 @@
 /*
- * APEX 3D AI – Triple-Check Engine (PRED + Random 5s Bubble + High-Confirm Pattern)
+ * APEX 3D AI – Triple-Check Engine + 2-Round Continuation Plan + Multi-Game URL Console
  * Public API: window.ASOverlay.{togglePanel, start, stop, betOnce, setSource, _remount}
  */
 (function () {
@@ -14,14 +14,14 @@
   const MAX_HISTORY = 200;
   const PAYOUT = 0.96;
   const RAND_START_ELAPSED = 2;     // Click Random 2s into round
-  const RAND_BUBBLE_MS = 5000;      // Wait full 5 seconds for Random bubbling before reading
+  const RAND_BUBBLE_MS = 5000;      // Wait full 5s for Random bubbling before reading
   const RAND_POLL_TRIES = 18;       // Extra ~3.6s poll window after 5s if popup lags
-  const RAND_MIN_SEC_LEFT = 13;     // Auto-scan needs >=13s left (5s bubble + read + bet window)
+  const RAND_MIN_SEC_LEFT = 13;     // Auto-scan needs >=13s left
   const RAND_MANUAL_MIN_LEFT = 7;   // Manual tap allowed down to 7s left
   const BET_MIN_ELAPSED = 10;       // Earliest auto-bet trigger (10s elapsed)
   const CUTOFF_SEC = 5;             // Never click confirm at <=5s
 
-  const LS_CFG = 'as_3d_cfg_v2';
+  const LS_CFG = 'as_3d_cfg_v3';
   const LS_POS = 'as_3d_pos_v1';
   const LS_UI = 'as_3d_ui_v2';
   const LS_HIST = 'as_3d_hist_v2';
@@ -31,15 +31,14 @@
   const BAL_RE = /[₹]\s*([\d,]+\.?\d*)/;
 
   const DEFAULTS = {
-    realMode: false,      // Default SIM for safe check; tap badge to switch REAL
-    playPct: 50,          // % of current balance distributed across paid levels
-    levels: 5,            // Default 5; customizable to any integer (1..50)
-    holdStep3: true,      // If true & levels >= 4, step 3 (index 2) is HOLD (no stake)
-    mult: 2,              // 2 = 2X, 3 = 3X
+    realMode: false,      // Default SIM for safe test; tap badge to switch REAL
+    playPct: 5,           // % of current balance distributed across Round 1 levels (5% fits R1+R2 on ₹1000)
+    levels: 4,            // Default 4 levels per round (customizable 1..25)
+    mult: 2,              // 2 = 2X, 3 = 3X (Round 2 continues same progression)
     targetProfit: 500,    // Auto-stop profit target (Rs)
     roundSec: 30,         // 30 or 60
     randAutoScan: true,   // Auto-click Random button once per period
-    patFallback: true,    // Allow high-confirm pattern to confirm on mismatch / scan fail
+    patFallback: true,    // Allow high-confirm pattern fallback on mismatch / scan error
     simBalance: 1000,
   };
 
@@ -96,8 +95,9 @@
   }
 
   let cfg = lsGet(LS_CFG, Object.assign({}, DEFAULTS));
-  cfg.levels = Math.max(1, Math.min(50, Math.floor(Number(cfg.levels) || 5)));
+  cfg.levels = Math.max(1, Math.min(25, Math.floor(Number(cfg.levels) || 4)));
   cfg.mult = Number(cfg.mult) === 3 ? 3 : 2;
+  cfg.playPct = Math.max(1, Math.min(100, Number(cfg.playPct) || 5));
   if (typeof cfg.patFallback !== 'boolean') cfg.patFallback = true;
 
   let uiState = lsGet(LS_UI, { min: false, hidden: false, showHist: true });
@@ -106,29 +106,34 @@
 
   const state = {
     running: false,
-    step: 0,              // 0 .. cfg.levels - 1
-    sessionPool: 0,
+    round: 1,                // 1 or 2
+    level: 0,                // 0 .. cfg.levels - 1 inside current round
+    waitingVirtualWin: false,// True after R1 ends until 1 virtual win occurs on final signal
+    sessionPool: 0,          // Locked R1 pool for current cycle
+    r1Plan: [],
+    r2Plan: [],
     balance: cfg.simBalance,
     pnl: 0,
     wins: Number(savedHist.wins) || 0,
     losses: Number(savedHist.losses) || 0,
     historyLog: Array.isArray(savedHist.rows) ? savedHist.rows.slice(0, MAX_HISTORY) : [],
-    pendingBet: null,     // { period, pick, predPick, randPick, patPick, confirmSource, stake, real, step }
-    lastEval: null,       // { period, predPick, randPick, patPick, confirmPick, confirmSource, isWaitStep }
+    pendingBet: null,        // { period, pick, predPick, randPick, patPick, confirmSource, stake, real, round, level }
+    lastEval: null,          // { period, predPick, randPick, patPick, confirmPick, confirmSource, isVirtualWait }
     lastAnalyzedPeriod: null,
     lastTargetPer: null,
-    predPick: null,       // 'B' | 'S' | null
+    predPick: null,          // 'B' | 'S' | null
     predReady: false,
-    patPick: null,        // 'B' | 'S' | null (internal high-confirm pattern)
+    patPick: null,           // 'B' | 'S' | null
     patActive: false,
     randPeriod: null,
-    randStatus: 'idle',   // 'idle' | 'checking' | 'done' | 'error'
-    randCountdown: 0,     // 5..1 during bubbling wait
+    randStatus: 'idle',      // 'idle' | 'checking' | 'done' | 'error'
+    randCountdown: 0,        // 5..1 during bubbling
     randNum: null,
-    randPick: null,       // 'B' | 'S' | null
-    confirmPick: null,    // 'B' | 'S' | null
-    confirmSource: null,  // 'TRIPLE' | 'MATCH' | 'PATTERN' | null
-    uiBusy: false,        // mutex for Random check / Real bet popup
+    randPick: null,          // 'B' | 'S' | null
+    rawConfirmPick: null,    // Pre-transform consensus pick (for agreeing badges)
+    confirmPick: null,       // Final pick placed on bet & displayed on 3D orb
+    confirmSource: null,     // 'TRIPLE' | 'MATCH' | 'PATTERN' | null
+    uiBusy: false,
   };
 
   let root = null;
@@ -194,53 +199,58 @@
     return st.display !== 'none' && st.visibility !== 'hidden' && parseFloat(st.opacity) > 0.1;
   }
 
-  /* ===================== Dynamic N-Level Plan ===================== */
-  function isHoldIndex(stepIdx) {
-    return !!cfg.holdStep3 && cfg.levels >= 4 && stepIdx === 2;
-  }
-
-  function buildLevelSchedule(pool, levels, mult, hold3) {
-    const L = Math.max(1, Math.min(50, Math.floor(Number(levels) || 5)));
+  /* ================= 2-Round Continuation Plan ================= */
+  // Round 1 distributes pool across M^0 .. M^(L-1) (e.g., 1, 2, 4, 8 for L=4, M=2)
+  // Round 2 continues straight with M^L .. M^(2L-1) (e.g., 16, 32, 64, 128)
+  function buildTwoRoundSchedule(pool, levels, mult) {
     const M = Number(mult) === 3 ? 3 : 2;
-    const useHold = !!hold3 && L >= 4;
-    const paidCount = useHold ? L - 1 : L;
+    const maxL = M === 3 ? 16 : 25;
+    const L = Math.max(1, Math.min(maxL, Math.floor(Number(levels) || 4)));
     const safePool = Math.max(0, Number(pool) || 0);
 
-    const weights = [];
-    let wSum = 0;
-    for (let i = 0; i < paidCount; i++) {
-      const w = Math.pow(M, Math.min(i, 40));
-      weights.push(w);
-      wSum += w;
+    const wSumR1 = (Math.pow(M, L) - 1) / (M - 1);
+    const baseUnit = safePool / (wSumR1 || 1);
+
+    const r1 = [];
+    for (let i = 0; i < L; i++) {
+      const exp = Math.min(i, M === 3 ? 32 : 50);
+      r1.push(Math.max(1, Math.floor(baseUnit * Math.pow(M, exp))));
     }
 
-    const paidStakes = weights.map(w => Math.max(1, Math.floor((safePool * w) / (wSum || 1))));
-    const slots = [];
-    let paidIdx = 0;
-    for (let s = 0; s < L; s++) {
-      if (useHold && s === 2) {
-        slots.push({ step: s, label: 'W', isHold: true, stake: 0 });
-      } else {
-        slots.push({ step: s, label: String(s + 1), isHold: false, stake: paidStakes[paidIdx++] || 1 });
-      }
+    const r2 = [];
+    for (let i = 0; i < L; i++) {
+      const exp = Math.min(L + i, M === 3 ? 32 : 50);
+      const fromUnit = Math.max(1, Math.floor(baseUnit * Math.pow(M, exp)));
+      const minStep = (i === 0 ? r1[L - 1] : r2[i - 1]) * M;
+      r2.push(Number.isFinite(minStep) ? Math.max(fromUnit, minStep) : fromUnit);
     }
-    return slots;
+
+    const r1Sum = r1.reduce((a, b) => a + b, 0);
+    const r2Sum = r2.reduce((a, b) => a + b, 0);
+    return { r1, r2, r1Sum, r2Sum, total: r1Sum + r2Sum };
   }
 
   function resetCyclePool() {
     const bal = Math.max(0, Number(state.balance) || 0);
-    state.sessionPool = +((bal * cfg.playPct) / 100).toFixed(2);
-    state.step = 0;
+    const pool = +((bal * cfg.playPct) / 100).toFixed(2);
+    const plan = buildTwoRoundSchedule(pool, cfg.levels, cfg.mult);
+    state.sessionPool = pool;
+    state.r1Plan = plan.r1;
+    state.r2Plan = plan.r2;
+    state.round = 1;
+    state.level = 0;
+    state.waitingVirtualWin = false;
   }
 
   function currentStake() {
-    if (isHoldIndex(state.step)) return 0;
-    if (state.sessionPool <= 0 && state.balance > 0) {
-      state.sessionPool = +((state.balance * cfg.playPct) / 100).toFixed(2);
+    if (state.waitingVirtualWin) return 0;
+    if (!state.r1Plan.length || !state.r2Plan.length) {
+      const plan = buildTwoRoundSchedule(state.sessionPool, cfg.levels, cfg.mult);
+      state.r1Plan = plan.r1;
+      state.r2Plan = plan.r2;
     }
-    const sched = buildLevelSchedule(state.sessionPool, cfg.levels, cfg.mult, cfg.holdStep3);
-    const slot = sched[Math.min(state.step, sched.length - 1)];
-    return slot ? slot.stake : 1;
+    const arr = state.round === 2 ? state.r2Plan : state.r1Plan;
+    return arr[Math.min(state.level, arr.length - 1)] || 1;
   }
 
   /* ========================== DOM Scraper ========================== */
@@ -269,7 +279,7 @@
       catch (e) { return b.period > a.period ? 1 : -1; }
     });
 
-    return found; // newest first
+    return found;
   }
 
   function scrapeBalance() {
@@ -326,13 +336,12 @@
     return { ready: true, pick };
   }
 
-  // Silent high-confidence pattern detector over latest 10 settled rounds
   function detectHighPattern(newestFirstRows) {
     if (!newestFirstRows || newestFirstRows.length < 5) {
       return { active: false, pick: null };
     }
 
-    const h10 = newestFirstRows.slice(0, 10).reverse(); // oldest -> newest
+    const h10 = newestFirstRows.slice(0, 10).reverse();
     const seq = h10.map(x => x.size);
     const n = seq.length;
     const last = seq[n - 1];
@@ -353,28 +362,14 @@
     const tail5 = n >= 5 ? seq.slice(-5).join('') : '';
     const tail6 = n >= 6 ? seq.slice(-6).join('') : '';
 
-    // 1. Long streak exhaustion (7+ consecutive -> opposite)
-    if (tailStreak >= 7) {
-      return { active: true, pick: opp };
-    }
-
-    // 2. Confirmed straight run (3 to 6 consecutive -> follow)
-    if (tailStreak >= 3 && tailStreak <= 6) {
-      return { active: true, pick: last };
-    }
-
-    // 3. Confirmed double-pair wave (BBSSBB / SSBBSS flip, BBSSB / SSBBS complete)
+    if (tailStreak >= 7) return { active: true, pick: opp };
+    if (tailStreak >= 3 && tailStreak <= 6) return { active: true, pick: last };
     if (tail6 === 'BBSSBB') return { active: true, pick: 'S' };
     if (tail6 === 'SSBBSS') return { active: true, pick: 'B' };
     if (tail5 === 'BBSSB') return { active: true, pick: 'B' };
     if (tail5 === 'SSBBS') return { active: true, pick: 'S' };
+    if (tailAlt >= 5) return { active: true, pick: opp };
 
-    // 4. Confirmed alternation run (5+ consecutive flips)
-    if (tailAlt >= 5) {
-      return { active: true, pick: opp };
-    }
-
-    // 5. Confirmed 3-round cyclic repeat (e.g., BBSBBS -> B, BSSBSS -> B)
     if (n >= 6) {
       const b1 = seq.slice(-6, -3).join('');
       const b2 = seq.slice(-3).join('');
@@ -383,7 +378,6 @@
       }
     }
 
-    // 6. Heavy 10-round dominance aligned with latest result
     if (n >= 10) {
       const bCount = seq.filter(x => x === 'B').length;
       const sCount = n - bCount;
@@ -394,18 +388,25 @@
     return { active: false, pick: null };
   }
 
-  // 3-Way Resolution: TRIPLE -> MATCH -> PATTERN (tie-breaker on mismatch) -> WAIT
+  // Silent parity adjustment on the final consensus signal (never shown on UI)
+  function applyFinalTransform(rawPick, targetPer) {
+    if (!rawPick) return null;
+    const digits = String(targetPer || '').replace(/\D/g, '');
+    if (!digits) return rawPick;
+    const lastDigit = Number(digits.slice(-1));
+    return (lastDigit % 2) === 1 ? rawPick : (rawPick === 'B' ? 'S' : 'B');
+  }
+
   function updateConfirmDecision() {
-    let pick = null;
+    let rawPick = null;
     let source = null;
 
     if (state.predReady && state.predPick && state.randStatus === 'done' && state.randPick) {
       if (state.predPick === state.randPick) {
-        pick = state.predPick;
+        rawPick = state.predPick;
         source = (state.patActive && state.patPick === state.predPick) ? 'TRIPLE' : 'MATCH';
       } else if (cfg.patFallback && state.patActive && state.patPick) {
-        // Mismatch between PRED & RAND; high-confirm pattern breaks the tie (2-of-3 agreement)
-        pick = state.patPick;
+        rawPick = state.patPick;
         source = 'PATTERN';
       }
     } else if (
@@ -416,19 +417,21 @@
       state.predReady &&
       state.predPick === state.patPick
     ) {
-      // Fallback only if Random scan errored AND PRED agrees with active pattern
-      pick = state.patPick;
+      rawPick = state.patPick;
       source = 'PATTERN';
     }
 
-    state.confirmPick = pick;
+    const finalPick = applyFinalTransform(rawPick, state.lastTargetPer);
+
+    state.rawConfirmPick = rawPick;
+    state.confirmPick = finalPick;
     state.confirmSource = source;
 
     if (state.lastEval && state.lastEval.period === state.lastTargetPer) {
       state.lastEval.predPick = state.predPick;
       state.lastEval.randPick = state.randPick;
       state.lastEval.patPick = state.patPick;
-      state.lastEval.confirmPick = pick;
+      state.lastEval.confirmPick = finalPick;
       state.lastEval.confirmSource = source;
     }
   }
@@ -501,9 +504,8 @@
       const pop = findActivePopup();
       if (!pop) return true;
       const cancelBtn = findCancelBtn(pop);
-      if (cancelBtn) {
-        cancelBtn.click();
-      } else {
+      if (cancelBtn) cancelBtn.click();
+      else {
         const overlay = document.querySelector('.van-overlay');
         if (overlay && isVisible(overlay)) overlay.click();
       }
@@ -534,6 +536,7 @@
     state.randCountdown = Math.ceil(RAND_BUBBLE_MS / 1000);
     state.randNum = null;
     state.randPick = null;
+    state.rawConfirmPick = null;
     state.confirmPick = null;
     state.confirmSource = null;
     renderUI();
@@ -544,7 +547,6 @@
       randBtn.click();
       showToast('Random bubbling (5s)...');
 
-      // Wait full 5 seconds (wall-clock accurate) without reading mid-animation digits
       const bubbleStart = Date.now();
       while (true) {
         const spent = Date.now() - bubbleStart;
@@ -564,7 +566,6 @@
       state.randCountdown = 0;
       renderUI();
 
-      // After full 5s bubbling completes, read final "Select X" popup (poll up to ~3.6s if lagging)
       let digit = null;
       let popEl = null;
       for (let i = 0; i < RAND_POLL_TRIES; i++) {
@@ -583,7 +584,7 @@
         state.randStatus = 'error';
         updateConfirmDecision();
         if (state.confirmPick) {
-          showToast(`Pattern ready: ${state.confirmPick === 'B' ? 'BIG' : 'SMALL'}`);
+          showToast(`Signal ready: ${state.confirmPick === 'B' ? 'BIG' : 'SMALL'}`);
         } else {
           showToast('Random read failed — tap RAND');
         }
@@ -600,14 +601,11 @@
       state.randStatus = 'done';
       updateConfirmDecision();
 
-      if (state.confirmSource === 'TRIPLE') {
-        showToast(`TRIPLE! ${state.confirmPick === 'B' ? 'BIG' : 'SMALL'} (Rand ${digit})`);
-      } else if (state.confirmSource === 'MATCH') {
-        showToast(`MATCH! ${state.confirmPick === 'B' ? 'BIG' : 'SMALL'} (Rand ${digit})`);
-      } else if (state.confirmSource === 'PATTERN') {
-        showToast(`PATTERN! ${state.confirmPick === 'B' ? 'BIG' : 'SMALL'} (2/3)`);
+      if (state.confirmPick) {
+        const sideLabel = state.confirmPick === 'B' ? 'BIG' : 'SMALL';
+        showToast(`${state.confirmSource}: ${sideLabel}`);
       } else {
-        showToast(`Mismatch (Rand ${digit} ${state.randPick}) — WAIT`);
+        showToast(`No match (Rand ${digit}) — WAIT`);
       }
       return true;
     } catch (e) {
@@ -703,7 +701,7 @@
 
       if (confirmBtn) {
         confirmBtn.click();
-        showToast(`Bet ₹${fmt(amount)} · ${label}`);
+        showToast(`R${state.round} Bet ₹${fmt(amount)} · ${label}`);
         return true;
       }
 
@@ -723,16 +721,24 @@
       if (isManual) showToast('No signal — WAIT');
       return;
     }
-    if (isHoldIndex(state.step)) {
-      if (isManual) showToast('Hold step active');
+    if (state.waitingVirtualWin) {
+      if (isManual) showToast('Waiting for 1 win');
       return;
     }
-    if (state.step === 0 && state.sessionPool <= 0) resetCyclePool();
+
+    // Refresh R1 pool on fresh live balance right before committing R1 L1 stake
+    if (state.round === 1 && state.level === 0) {
+      if (cfg.realMode) {
+        const liveBal = scrapeBalance();
+        if (liveBal !== null) state.balance = liveBal;
+      }
+      resetCyclePool();
+    }
 
     const stake = currentStake();
     if (stake <= 0) return;
-    if (state.balance > 0 && stake > state.balance) {
-      stopBot('Balance low — stopped');
+    if ((!cfg.realMode || state.balance > 0) && stake > state.balance) {
+      stopBot(`Balance low (need ₹${fmt(stake)})`);
       return;
     }
 
@@ -745,7 +751,8 @@
       confirmSource: state.confirmSource || 'MATCH',
       stake,
       real: cfg.realMode,
-      step: state.step,
+      round: state.round,
+      level: state.level,
     };
     state.pendingBet = betObj;
 
@@ -758,15 +765,20 @@
       });
     } else {
       state.balance = +(state.balance - stake).toFixed(2);
-      showToast(`SIM ₹${fmt(stake)} · ${pick === 'B' ? 'BIG' : 'SMALL'} (${betObj.confirmSource})`);
+      showToast(`SIM R${betObj.round} ₹${fmt(stake)} · ${pick === 'B' ? 'BIG' : 'SMALL'}`);
     }
     renderUI();
   }
 
   function startBot() {
     if (state.running) return;
-    if (state.step === 0) resetCyclePool();
+    if (state.round === 1 && state.level === 0 && !state.waitingVirtualWin) {
+      resetCyclePool();
+    }
     state.running = true;
+    if (state.lastEval && state.lastEval.period === state.lastTargetPer) {
+      state.lastEval.isVirtualWait = !!state.waitingVirtualWin;
+    }
     keepAwake(true);
     showToast(cfg.realMode ? 'Auto Bot ON (REAL)' : 'Auto Bot ON (SIM)');
     renderUI();
@@ -821,7 +833,7 @@
         position: fixed !important;
         top: 56px;
         right: 8px;
-        width: 262px !important;
+        width: 264px !important;
         max-height: 85vh;
         overflow-y: auto;
         overflow-x: hidden;
@@ -864,11 +876,7 @@
         touch-action: none;
         text-shadow: 0 2px 4px rgba(0,0,0,0.65);
         background: radial-gradient(circle at 32% 28%, #fde68a 0%, #f59e0b 32%, #92400e 76%, #291505 100%);
-        box-shadow:
-          0 8px 18px rgba(0,0,0,0.72),
-          0 0 18px rgba(245,158,11,0.5),
-          inset 0 2px 4px rgba(255,255,255,0.55),
-          inset 0 -5px 8px rgba(0,0,0,0.45);
+        box-shadow: 0 8px 18px rgba(0,0,0,0.72), 0 0 18px rgba(245,158,11,0.5), inset 0 2px 4px rgba(255,255,255,0.55), inset 0 -5px 8px rgba(0,0,0,0.45);
         border: 1.5px solid rgba(255,255,255,0.35);
       }
       .nx-mini-orb.small {
@@ -884,9 +892,7 @@
         box-shadow: 0 8px 18px rgba(0,0,0,0.72), inset 0 2px 4px rgba(255,255,255,0.35);
       }
       .nx-mini-orb::after {
-        content: '';
-        position: absolute;
-        top: 6px; left: 9px; width: 14px; height: 8px; border-radius: 50%;
+        content: ''; position: absolute; top: 6px; left: 9px; width: 14px; height: 8px; border-radius: 50%;
         background: rgba(255,255,255,0.55); filter: blur(1px); transform: rotate(-28deg); pointer-events: none;
       }
 
@@ -899,12 +905,7 @@
         border-left: 1px solid rgba(255,255,255,0.16);
         border-right: 1px solid rgba(0,0,0,0.65);
         border-bottom: 5px solid #04070e;
-        box-shadow:
-          0 16px 32px rgba(0,0,0,0.82),
-          0 5px 0 #0a0f1d,
-          0 0 26px rgba(245,158,11,0.14),
-          inset 0 1px 0 rgba(255,255,255,0.2),
-          inset 0 -3px 8px rgba(0,0,0,0.55);
+        box-shadow: 0 16px 32px rgba(0,0,0,0.82), 0 5px 0 #0a0f1d, 0 0 26px rgba(245,158,11,0.14), inset 0 1px 0 rgba(255,255,255,0.2), inset 0 -3px 8px rgba(0,0,0,0.55);
         transform: rotateX(1.5deg);
         overflow: hidden;
         color: #f8fafc;
@@ -912,29 +913,19 @@
 
       /* Header */
       .nx-head {
-        position: relative;
-        display: flex;
-        align-items: center;
-        gap: 6px;
-        padding: 7px 9px;
+        position: relative; display: flex; align-items: center; gap: 6px; padding: 7px 9px;
         background: linear-gradient(180deg, #273452 0%, #151e33 55%, #0d1424 100%);
         border-bottom: 1.5px solid rgba(245,158,11,0.38);
         box-shadow: 0 3px 10px rgba(0,0,0,0.45), inset 0 1px 0 rgba(255,255,255,0.24);
-        cursor: move;
-        touch-action: none;
-        overflow: hidden;
+        cursor: move; touch-action: none; overflow: hidden;
       }
       .nx-head::after {
-        content: '';
-        position: absolute;
-        top: 0; left: 0; width: 42%; height: 100%;
+        content: ''; position: absolute; top: 0; left: 0; width: 42%; height: 100%;
         background: linear-gradient(90deg, transparent, rgba(255,255,255,0.14), transparent);
-        animation: nxSheen 5.5s ease-in-out infinite;
-        pointer-events: none;
+        animation: nxSheen 5.5s ease-in-out infinite; pointer-events: none;
       }
       .nx-gem {
-        width: 21px; height: 21px; border-radius: 7px;
-        display: flex; align-items: center; justify-content: center;
+        width: 21px; height: 21px; border-radius: 7px; display: flex; align-items: center; justify-content: center;
         font-size: 11px; font-weight: 900; color: #1c1002;
         background: linear-gradient(145deg, #fef08a 0%, #f59e0b 55%, #b45309 100%);
         box-shadow: 0 2px 6px rgba(0,0,0,0.55), inset 0 1px 1px rgba(255,255,255,0.7);
@@ -950,10 +941,7 @@
         display: flex; align-items: center; gap: 4px;
         font-size: 7.2px; letter-spacing: 0.7px; color: #94a3b8; font-weight: 700;
       }
-      .nx-led {
-        display: inline-block; width: 5px; height: 5px; border-radius: 50%;
-        background: #64748b;
-      }
+      .nx-led { display: inline-block; width: 5px; height: 5px; border-radius: 50%; background: #64748b; }
       .nx-led.on { background: #10b981; box-shadow: 0 0 8px #10b981; animation: nxLed 1.4s infinite; }
       .nx-led.hold { background: #f59e0b; box-shadow: 0 0 8px #f59e0b; animation: nxLed 1s infinite; }
 
@@ -986,18 +974,10 @@
       .nx-meta b { color: #f8fafc; font-weight: 800; }
       .nx-clock { color: #38bdf8 !important; font-variant-numeric: tabular-nums; }
 
-      /* 3-Input Check Strip (PRED + RAND + PAT) */
-      .nx-tri {
-        display: grid;
-        grid-template-columns: 1fr 1fr 1fr;
-        gap: 4px;
-        align-items: stretch;
-        margin-bottom: 6px;
-      }
+      /* 3-Input Check Strip */
+      .nx-tri { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 4px; align-items: stretch; margin-bottom: 6px; }
       .nx-dbox {
-        padding: 4px 3px;
-        border-radius: 8px;
-        text-align: center;
+        padding: 4px 3px; border-radius: 8px; text-align: center;
         background: linear-gradient(180deg, #162036 0%, #0b111e 100%);
         border: 1px solid rgba(255,255,255,0.12);
         box-shadow: 0 2px 0 #020617, inset 0 1px 0 rgba(255,255,255,0.14);
@@ -1009,13 +989,8 @@
       }
       .nx-dbox.rand-btn { cursor: pointer; }
       .nx-dbox.rand-btn:active { transform: translateY(1px); }
-      .nx-dbox small {
-        display: block; font-size: 6.8px; font-weight: 800; letter-spacing: 0.5px; color: #94a3b8;
-      }
-      .nx-dbox b {
-        display: block; font-size: 9.4px; font-weight: 900; letter-spacing: 0.2px;
-        color: #cbd5e1; white-space: nowrap; margin-top: 1px;
-      }
+      .nx-dbox small { display: block; font-size: 6.8px; font-weight: 800; letter-spacing: 0.5px; color: #94a3b8; }
+      .nx-dbox b { display: block; font-size: 9.4px; font-weight: 900; color: #cbd5e1; white-space: nowrap; margin-top: 1px; }
       .nx-dbox b.B { color: #fbbf24; }
       .nx-dbox b.S { color: #38bdf8; }
       .nx-dbox b.chk { color: #fde68a; font-size: 8.6px; }
@@ -1023,31 +998,20 @@
 
       /* Confirm 3D Chamber */
       .nx-chamber {
-        display: flex; align-items: center; gap: 11px;
-        padding: 9px 10px; border-radius: 13px;
+        display: flex; align-items: center; gap: 11px; padding: 9px 10px; border-radius: 13px;
         background: radial-gradient(circle at 22% 50%, rgba(245,158,11,0.12) 0%, transparent 55%), linear-gradient(180deg, #050811 0%, #0c1322 50%, #070b16 100%);
         border-top: 1px solid rgba(0,0,0,0.85); border-bottom: 1px solid rgba(255,255,255,0.14);
         box-shadow: inset 0 6px 14px rgba(0,0,0,0.85), 0 1px 0 rgba(255,255,255,0.08);
         margin-bottom: 6px;
       }
-      .nx-chamber.small {
-        background: radial-gradient(circle at 22% 50%, rgba(56,189,248,0.14) 0%, transparent 55%), linear-gradient(180deg, #050811 0%, #0c1322 50%, #070b16 100%);
-      }
-      .nx-chamber.hold {
-        background: radial-gradient(circle at 22% 50%, rgba(251,191,36,0.14) 0%, transparent 55%), linear-gradient(180deg, #050811 0%, #14120a 50%, #070b16 100%);
-      }
-      .nx-chamber.triple {
-        border-color: rgba(16,185,129,0.5);
-        box-shadow: inset 0 6px 14px rgba(0,0,0,0.85), 0 0 14px rgba(16,185,129,0.22);
-      }
-      .nx-orb-stage {
-        width: 52px; height: 56px; display: flex; flex-direction: column; align-items: center; justify-content: center; flex-shrink: 0;
-      }
+      .nx-chamber.small { background: radial-gradient(circle at 22% 50%, rgba(56,189,248,0.14) 0%, transparent 55%), linear-gradient(180deg, #050811 0%, #0c1322 50%, #070b16 100%); }
+      .nx-chamber.hold { background: radial-gradient(circle at 22% 50%, rgba(251,191,36,0.14) 0%, transparent 55%), linear-gradient(180deg, #050811 0%, #14120a 50%, #070b16 100%); }
+      .nx-chamber.triple { border-color: rgba(16,185,129,0.5); box-shadow: inset 0 6px 14px rgba(0,0,0,0.85), 0 0 14px rgba(16,185,129,0.22); }
+      .nx-orb-stage { width: 52px; height: 56px; display: flex; flex-direction: column; align-items: center; justify-content: center; flex-shrink: 0; }
       .nx-orb {
         position: relative; width: 46px; height: 46px; border-radius: 50%;
         display: flex; align-items: center; justify-content: center;
-        font-size: 20px; font-weight: 900; color: #fff;
-        text-shadow: 0 2px 5px rgba(0,0,0,0.65);
+        font-size: 20px; font-weight: 900; color: #fff; text-shadow: 0 2px 5px rgba(0,0,0,0.65);
         animation: nxFloat 3s ease-in-out infinite;
         background: radial-gradient(circle at 32% 26%, #fef9c3 0%, #fbbf24 26%, #b45309 68%, #361803 100%);
         box-shadow: 0 0 18px rgba(245,158,11,0.52), inset 0 3px 6px rgba(255,255,255,0.65), inset 0 -7px 10px rgba(0,0,0,0.5);
@@ -1083,13 +1047,8 @@
         font-size: 7.2px; font-weight: 800; letter-spacing: 0.6px; margin-bottom: 2px;
         background: rgba(16,185,129,0.18); color: #34d399; border: 1px solid rgba(16,185,129,0.5);
       }
-      .nx-sig-tag.triple {
-        background: linear-gradient(90deg, rgba(16,185,129,0.28), rgba(251,191,36,0.25));
-        color: #6ee7b7; border-color: #34d399;
-      }
-      .nx-sig-tag.pat {
-        background: rgba(56,189,248,0.18); color: #7dd3fc; border-color: rgba(56,189,248,0.55);
-      }
+      .nx-sig-tag.triple { background: linear-gradient(90deg, rgba(16,185,129,0.28), rgba(251,191,36,0.25)); color: #6ee7b7; border-color: #34d399; }
+      .nx-sig-tag.pat { background: rgba(56,189,248,0.18); color: #7dd3fc; border-color: rgba(56,189,248,0.55); }
       .nx-sig-tag.hold { background: rgba(245,158,11,0.2); color: #fbbf24; border-color: rgba(245,158,11,0.55); }
       .nx-sig-tag.sync { background: rgba(148,163,184,0.16); color: #cbd5e1; border-color: rgba(148,163,184,0.35); }
       .nx-sig-word {
@@ -1101,43 +1060,42 @@
       .nx-sig-sub { font-size: 8.2px; color: #94a3b8; margin-top: 2px; font-weight: 600; }
 
       /* Progress Bar */
-      .nx-bar {
-        height: 4px; border-radius: 99px; background: #060a14;
-        box-shadow: inset 0 1px 3px rgba(0,0,0,0.9); overflow: hidden; margin-bottom: 6px;
-      }
-      .nx-bar i {
-        display: block; height: 100%; width: 0%; border-radius: 99px;
-        background: linear-gradient(90deg, #0ea5e9, #fbbf24);
-        box-shadow: 0 0 8px rgba(251,191,36,0.6); transition: width 0.5s linear;
-      }
+      .nx-bar { height: 4px; border-radius: 99px; background: #060a14; box-shadow: inset 0 1px 3px rgba(0,0,0,0.9); overflow: hidden; margin-bottom: 6px; }
+      .nx-bar i { display: block; height: 100%; width: 0%; border-radius: 99px; background: linear-gradient(90deg, #0ea5e9, #fbbf24); box-shadow: 0 0 8px rgba(251,191,36,0.6); transition: width 0.5s linear; }
 
-      /* Dynamic Level LED Rail */
-      .nx-rail {
-        display: flex; flex-wrap: wrap; gap: 3px; margin-bottom: 6px;
+      /* Round + Dynamic Level LED Rail */
+      .nx-rail { display: flex; flex-wrap: wrap; align-items: center; gap: 3px; margin-bottom: 6px; }
+      .nx-rbadge {
+        padding: 0 6px; height: 17px; border-radius: 5px; display: flex; align-items: center; justify-content: center;
+        font-size: 7.8px; font-weight: 900; letter-spacing: 0.4px;
+        background: rgba(16,185,129,0.2); border: 1px solid rgba(16,185,129,0.55); color: #6ee7b7;
+      }
+      .nx-rbadge.r2 {
+        background: rgba(245,158,11,0.24); border-color: rgba(245,158,11,0.7); color: #fde68a;
       }
       .nx-node {
-        flex: 1 0 16%; min-width: 22px; height: 17px; border-radius: 5px;
+        flex: 1 0 14%; min-width: 22px; height: 17px; border-radius: 5px;
         display: flex; align-items: center; justify-content: center;
         font-size: 8px; font-weight: 900; color: #64748b;
         background: linear-gradient(180deg, #162036 0%, #0b111e 100%);
-        border: 1px solid rgba(255,255,255,0.08);
-        box-shadow: 0 1.5px 0 #020617;
+        border: 1px solid rgba(255,255,255,0.08); box-shadow: 0 1.5px 0 #020617;
       }
-      .nx-node.wait-slot { color: #92400e; border-color: rgba(245,158,11,0.25); }
       .nx-node.done { color: #f87171; background: linear-gradient(180deg, #3b1219 0%, #1c090d 100%); border-color: rgba(239,68,68,0.45); }
       .nx-node.active {
         color: #052e16; background: linear-gradient(180deg, #6ee7b7 0%, #10b981 100%);
         border-color: #a7f3d0; box-shadow: 0 1.5px 0 #064e3b, 0 0 8px rgba(16,185,129,0.55);
       }
-      .nx-node.active.wait-slot {
+      .nx-node.active.r2-act {
         color: #291505; background: linear-gradient(180deg, #fde68a 0%, #f59e0b 100%);
-        border-color: #fef3c7; box-shadow: 0 1.5px 0 #78350f, 0 0 8px rgba(245,158,11,0.6);
+        border-color: #fef3c7; box-shadow: 0 1.5px 0 #78350f, 0 0 8px rgba(245,158,11,0.65);
+      }
+      .nx-node.waiting {
+        color: #fde68a; border-color: rgba(245,158,11,0.6);
+        background: linear-gradient(180deg, #451a03 0%, #1c0c02 100%);
       }
 
       /* Stats */
-      .nx-stats {
-        display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; margin-bottom: 7px;
-      }
+      .nx-stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; margin-bottom: 7px; }
       .nx-cube {
         padding: 4px 2px; border-radius: 8px; text-align: center;
         background: linear-gradient(180deg, #1b263d 0%, #0e1525 100%);
@@ -1145,7 +1103,7 @@
         box-shadow: 0 3px 6px rgba(0,0,0,0.45);
       }
       .nx-cube small { display: block; font-size: 6.8px; color: #94a3b8; font-weight: 700; }
-      .nx-cube b { font-size: 9.2px; font-weight: 800; color: #f8fafc; white-space: nowrap; }
+      .nx-cube b { font-size: 9px; font-weight: 800; color: #f8fafc; white-space: nowrap; }
 
       /* Buttons */
       .nx-btns { display: flex; gap: 4px; margin-bottom: 6px; }
@@ -1161,13 +1119,12 @@
       .nx-btn.icon { flex: 0.36; background: linear-gradient(180deg, #334155 0%, #1e293b 100%); font-size: 11px; }
       .nx-btn.icon.on { border-color: #fbbf24; color: #fbbf24; }
 
-      /* Drawers (Settings & Multi-Game URL Manager) */
+      /* Drawers */
       .nx-drawer {
         display: none; padding: 7px; border-radius: 10px;
         background: linear-gradient(180deg, #0b1120 0%, #070b14 100%);
         border: 1px solid rgba(245,158,11,0.38);
-        box-shadow: inset 0 3px 8px rgba(0,0,0,0.8);
-        margin-bottom: 6px;
+        box-shadow: inset 0 3px 8px rgba(0,0,0,0.8); margin-bottom: 6px;
       }
       .nx-drawer.open { display: block; }
       .nx-cfg-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; margin-bottom: 6px; }
@@ -1178,11 +1135,12 @@
         font-size: 9.8px; font-weight: 700;
       }
       .nx-plan {
-        font-size: 7.8px; line-height: 1.4; color: #a7f3d0;
+        font-size: 7.6px; line-height: 1.42; color: #a7f3d0;
         background: rgba(16,185,129,0.1); border: 1px solid rgba(16,185,129,0.28);
         border-radius: 6px; padding: 4px 6px; margin-bottom: 6px;
-        max-height: 54px; overflow-y: auto;
+        max-height: 68px; overflow-y: auto;
       }
+      .nx-plan .warn { color: #fbbf24; font-weight: 800; }
 
       /* Game List Items */
       .nx-glist { max-height: 105px; overflow-y: auto; margin-bottom: 6px; display: flex; flex-direction: column; gap: 4px; }
@@ -1194,14 +1152,8 @@
       .nx-ginfo { flex: 1; min-width: 0; line-height: 1.2; }
       .nx-ginfo b { display: block; font-size: 9px; color: #f8fafc; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       .nx-ginfo small { display: block; font-size: 7.2px; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-      .nx-gopen {
-        padding: 3px 6px; border-radius: 5px; border: none; font-size: 8px; font-weight: 900;
-        background: #0284c7; color: #fff; cursor: pointer;
-      }
-      .nx-gdel {
-        padding: 3px 5px; border-radius: 5px; border: none; font-size: 9px; font-weight: 900;
-        background: #7f1d1d; color: #fca5a5; cursor: pointer;
-      }
+      .nx-gopen { padding: 3px 6px; border-radius: 5px; border: none; font-size: 8px; font-weight: 900; background: #0284c7; color: #fff; cursor: pointer; }
+      .nx-gdel { padding: 3px 5px; border-radius: 5px; border: none; font-size: 9px; font-weight: 900; background: #7f1d1d; color: #fca5a5; cursor: pointer; }
 
       /* 200-Period History */
       .nx-hist-bar {
@@ -1215,7 +1167,7 @@
         background: #050811; border: 1px solid rgba(255,255,255,0.09);
         box-shadow: inset 0 3px 8px rgba(0,0,0,0.85); margin-top: 3px;
       }
-      .nx-tbl { width: 100%; border-collapse: collapse; font-size: 7.9px; text-align: center; }
+      .nx-tbl { width: 100%; border-collapse: collapse; font-size: 7.8px; text-align: center; }
       .nx-tbl th {
         position: sticky; top: 0; background: linear-gradient(180deg, #1e293b 0%, #0f172a 100%);
         color: #fbbf24; padding: 4px 1px; font-weight: 800; border-bottom: 1px solid #334155; z-index: 1;
@@ -1226,7 +1178,8 @@
       .nx-skip { color: #fbbf24 !important; font-weight: 800; }
       .nx-b { color: #fbbf24 !important; font-weight: 900; }
       .nx-s { color: #38bdf8 !important; font-weight: 900; }
-      .nx-src { font-size: 6.6px; color: #94a3b8; margin-left: 1px; font-weight: 800; }
+      .nx-src { font-size: 6.4px; color: #94a3b8; margin-left: 1px; font-weight: 800; }
+      .nx-rtag { font-size: 6.2px; color: #fbbf24; margin-right: 2px; font-weight: 900; }
 
       /* Toast */
       #nx-toast {
@@ -1312,7 +1265,7 @@
             <div class="nx-cube"><small>BAL</small><b id="nx-bal">₹0</b></div>
             <div class="nx-cube"><small>BET</small><b id="nx-bet">₹0</b></div>
             <div class="nx-cube"><small>P/L</small><b id="nx-pnl">+₹0</b></div>
-            <div class="nx-cube"><small>LVL</small><b id="nx-step">1/${cfg.levels}</b></div>
+            <div class="nx-cube"><small id="nx-step-lbl">R1</small><b id="nx-step">1/${cfg.levels}</b></div>
           </div>
 
           <div class="nx-btns">
@@ -1342,7 +1295,7 @@
           <div class="nx-drawer" id="nx-cfg">
             <div class="nx-cfg-grid">
               <div><label>PLAY AMT (%)</label><input type="number" id="nx-in-pct" min="1" max="100" value="${cfg.playPct}"></div>
-              <div><label>BET LEVELS (ANY)</label><input type="number" id="nx-in-lvl" min="1" max="50" value="${cfg.levels}"></div>
+              <div><label>LEVELS (PER RND)</label><input type="number" id="nx-in-lvl" min="1" max="25" value="${cfg.levels}"></div>
               <div>
                 <label>MULTIPLIER</label>
                 <select id="nx-in-mult">
@@ -1351,13 +1304,6 @@
                 </select>
               </div>
               <div><label>TARGET ₹</label><input type="number" id="nx-in-target" min="10" value="${cfg.targetProfit}"></div>
-              <div>
-                <label>STEP 3 HOLD</label>
-                <select id="nx-in-hold3">
-                  <option value="true" ${cfg.holdStep3 ? 'selected' : ''}>ON</option>
-                  <option value="false" ${!cfg.holdStep3 ? 'selected' : ''}>OFF</option>
-                </select>
-              </div>
               <div>
                 <label>RANDOM SCAN</label>
                 <select id="nx-in-rscan">
@@ -1372,7 +1318,7 @@
                   <option value="false" ${!cfg.patFallback ? 'selected' : ''}>OFF</option>
                 </select>
               </div>
-              <div>
+              <div style="grid-column:span 2;">
                 <label>ROUND LENGTH</label>
                 <select id="nx-in-round">
                   <option value="30" ${cfg.roundSec === 30 ? 'selected' : ''}>30 SEC</option>
@@ -1449,14 +1395,17 @@
     const el = document.getElementById('nx-plan');
     if (!el) return;
     const pct = Math.min(100, Math.max(1, Number(document.getElementById('nx-in-pct')?.value) || cfg.playPct));
-    const lvls = Math.min(50, Math.max(1, Math.floor(Number(document.getElementById('nx-in-lvl')?.value) || cfg.levels)));
     const mult = Number(document.getElementById('nx-in-mult')?.value) === 3 ? 3 : 2;
-    const hold3 = (document.getElementById('nx-in-hold3')?.value || String(cfg.holdStep3)) === 'true';
+    const maxL = mult === 3 ? 16 : 25;
+    const lvls = Math.min(maxL, Math.max(1, Math.floor(Number(document.getElementById('nx-in-lvl')?.value) || cfg.levels)));
 
     const pool = Math.round((state.balance * pct) / 100);
-    const sched = buildLevelSchedule(pool, lvls, mult, hold3);
-    const line = sched.map(s => (s.isHold ? '<b>W</b>' : `L${s.label}:₹${s.stake}`)).join(' · ');
-    el.innerHTML = `Pool (${pct}%): <b>₹${fmt(pool)}</b> (${lvls} Lvls)<br>${line}`;
+    const plan = buildTwoRoundSchedule(pool, lvls, mult);
+    const needWarn = plan.total > state.balance ? ` <span class="warn">(Bal low)</span>` : '';
+    el.innerHTML =
+      `R1 (${pct}% = ₹${fmt(pool)}): ${plan.r1.map(x => '₹' + x).join(' · ')}<br>` +
+      `R2 (after 1W): ${plan.r2.map(x => '₹' + x).join(' · ')}<br>` +
+      `Total R1+R2: <b>₹${fmt(plan.total)}</b>${needWarn}`;
   }
 
   function bindEvents() {
@@ -1493,6 +1442,9 @@
       if (!state.lastTargetPer) return showToast('Syncing data...');
       if (state.pendingBet && state.pendingBet.period === state.lastTargetPer) {
         return showToast('Already placed');
+      }
+      if (state.waitingVirtualWin) {
+        return showToast('Waiting for 1 win');
       }
       if (state.confirmPick) {
         placeBet(state.lastTargetPer, state.confirmPick, true);
@@ -1573,7 +1525,7 @@
       showToast(`Saved: ${name}`);
     });
 
-    ['nx-in-pct', 'nx-in-lvl', 'nx-in-mult', 'nx-in-hold3'].forEach(id => {
+    ['nx-in-pct', 'nx-in-lvl', 'nx-in-mult'].forEach(id => {
       const inp = document.getElementById(id);
       if (inp) {
         inp.addEventListener('input', updatePlanPreview);
@@ -1582,11 +1534,11 @@
     });
 
     document.getElementById('nx-save').addEventListener('click', () => {
-      cfg.playPct = Math.min(100, Math.max(1, Number(document.getElementById('nx-in-pct').value) || 50));
-      cfg.levels = Math.min(50, Math.max(1, Math.floor(Number(document.getElementById('nx-in-lvl').value) || 5)));
+      cfg.playPct = Math.min(100, Math.max(1, Number(document.getElementById('nx-in-pct').value) || 5));
       cfg.mult = Number(document.getElementById('nx-in-mult').value) === 3 ? 3 : 2;
+      const maxL = cfg.mult === 3 ? 16 : 25;
+      cfg.levels = Math.min(maxL, Math.max(1, Math.floor(Number(document.getElementById('nx-in-lvl').value) || 4)));
       cfg.targetProfit = Math.max(10, Number(document.getElementById('nx-in-target').value) || 500);
-      cfg.holdStep3 = document.getElementById('nx-in-hold3').value === 'true';
       cfg.randAutoScan = document.getElementById('nx-in-rscan').value === 'true';
       cfg.patFallback = document.getElementById('nx-in-pat').value === 'true';
       cfg.roundSec = Number(document.getElementById('nx-in-round').value) === 60 ? 60 : 30;
@@ -1596,7 +1548,7 @@
       showSettings = false;
       document.getElementById('nx-cfg').classList.remove('open');
       document.getElementById('nx-cfgbtn').classList.remove('on');
-      showToast(`Saved (${cfg.levels} Levels)`);
+      showToast(`Saved (${cfg.playPct}% · ${cfg.levels}L)`);
       renderUI();
     });
 
@@ -1676,25 +1628,28 @@
     modeEl.textContent = cfg.realMode ? 'REAL' : 'SIM';
     modeEl.className = 'nx-mode ' + (cfg.realMode ? 'real' : 'sim');
 
-    const isHoldSlot = isHoldIndex(state.step);
     const hasConfirm = !!state.confirmPick;
+    const isWaitWin = state.waitingVirtualWin;
     const isWaitMismatch = !hasConfirm && state.predReady && (state.randStatus === 'done' || state.randStatus === 'error');
 
     // LED Header Status
     const ledEl = document.getElementById('nx-led');
     const subStat = document.getElementById('nx-substat');
-    if (state.running && (isHoldSlot || isWaitMismatch)) {
+    if (state.running && isWaitWin) {
       ledEl.className = 'nx-led hold';
-      subStat.textContent = isWaitMismatch ? 'WAIT SIGNAL' : 'HOLD LEVEL';
+      subStat.textContent = 'WAIT 1 WIN';
+    } else if (state.running && isWaitMismatch) {
+      ledEl.className = 'nx-led hold';
+      subStat.textContent = 'WAIT SIGNAL';
     } else if (state.running) {
       ledEl.className = 'nx-led on';
-      subStat.textContent = state.confirmSource === 'TRIPLE' ? 'TRIPLE LOCK' : 'ACTIVE';
+      subStat.textContent = state.round === 2 ? 'R2 ACTIVE' : (state.confirmSource === 'TRIPLE' ? 'TRIPLE LOCK' : 'ACTIVE');
     } else {
       ledEl.className = 'nx-led';
-      subStat.textContent = 'STANDBY';
+      subStat.textContent = isWaitWin ? 'R2 HOLD' : 'STANDBY';
     }
 
-    // 3-Input Strip (PRED | RAND | PAT)
+    // 3-Input Strip (green glow when agreeing with consensus before final bet)
     const predBox = document.getElementById('nx-pred-box');
     const predEl = document.getElementById('nx-pred-val');
     if (state.predReady && state.predPick) {
@@ -1704,7 +1659,7 @@
       predEl.textContent = '—';
       predEl.className = 'off';
     }
-    predBox.classList.toggle('agree', hasConfirm && state.predPick === state.confirmPick);
+    predBox.classList.toggle('agree', !!state.rawConfirmPick && state.predPick === state.rawConfirmPick);
 
     const randBox = document.getElementById('nx-rand-box');
     const randEl = document.getElementById('nx-rand-val');
@@ -1721,7 +1676,7 @@
       randEl.textContent = cfg.randAutoScan ? 'WAIT' : 'TAP';
       randEl.className = 'off';
     }
-    randBox.classList.toggle('agree', hasConfirm && state.randStatus === 'done' && state.randPick === state.confirmPick);
+    randBox.classList.toggle('agree', !!state.rawConfirmPick && state.randStatus === 'done' && state.randPick === state.rawConfirmPick);
 
     const patBox = document.getElementById('nx-pat-box');
     const patEl = document.getElementById('nx-pat-val');
@@ -1732,9 +1687,9 @@
       patEl.textContent = '—';
       patEl.className = 'off';
     }
-    patBox.classList.toggle('agree', hasConfirm && state.patActive && state.patPick === state.confirmPick);
+    patBox.classList.toggle('agree', !!state.rawConfirmPick && state.patActive && state.patPick === state.rawConfirmPick);
 
-    // Main 3D Chamber & Orb (Final Confirmed Verdict)
+    // Main 3D Chamber & Orb (Final Bet Side Only!)
     const chamber = document.getElementById('nx-chamber');
     const orb = document.getElementById('nx-orb');
     const orbSh = document.getElementById('nx-orb-sh');
@@ -1749,26 +1704,36 @@
       const isTriple = src === 'TRIPLE';
       const isPat = src === 'PATTERN';
 
-      if (isHoldSlot && state.running) {
+      if (isWaitWin) {
         chamber.className = 'nx-chamber hold';
         orb.className = 'nx-orb wait'; orb.textContent = 'W';
         orbSh.className = 'nx-orb-shadow';
         miniOrb.className = 'nx-mini-orb wait'; miniOrb.textContent = 'W';
-        tag.className = 'nx-sig-tag hold'; tag.textContent = `${src} · HOLD`;
+        tag.className = 'nx-sig-tag hold'; tag.textContent = `R2 · WAIT WIN`;
         word.className = 'nx-sig-word ' + (isBig ? '' : 'small'); word.textContent = isBig ? 'BIG' : 'SMALL';
-        sub.textContent = 'Level hold round (no bet)';
+        sub.textContent = 'Waiting for 1 win (no bet)';
       } else {
         chamber.className = 'nx-chamber' + (isBig ? '' : ' small') + (isTriple ? ' triple' : '');
         orb.className = 'nx-orb ' + (isBig ? '' : 'small'); orb.textContent = isBig ? 'B' : 'S';
         orbSh.className = 'nx-orb-shadow ' + (isBig ? '' : 'small');
         miniOrb.className = 'nx-mini-orb ' + (isBig ? '' : 'small'); miniOrb.textContent = isBig ? 'B' : 'S';
         tag.className = 'nx-sig-tag' + (isTriple ? ' triple' : (isPat ? ' pat' : ''));
-        tag.textContent = `${src} · BET`;
+        tag.textContent = `${src} · R${state.round} BET`;
         word.className = 'nx-sig-word ' + (isBig ? '' : 'small'); word.textContent = isBig ? 'BIG' : 'SMALL';
         sub.textContent = state.pendingBet
-          ? `Placed ₹${fmt(state.pendingBet.stake)}`
-          : `Confirm bet: ₹${fmt(currentStake())}`;
+          ? `Placed R${state.pendingBet.round} ₹${fmt(state.pendingBet.stake)}`
+          : `Confirm R${state.round}: ₹${fmt(currentStake())}`;
       }
+    } else if (isWaitWin) {
+      chamber.className = 'nx-chamber hold';
+      orb.className = 'nx-orb wait'; orb.textContent = 'W';
+      orbSh.className = 'nx-orb-shadow';
+      miniOrb.className = 'nx-mini-orb wait'; miniOrb.textContent = 'W';
+      tag.className = 'nx-sig-tag hold'; tag.textContent = 'R2 · WAIT 1 WIN';
+      word.className = 'nx-sig-word idle'; word.textContent = 'HOLD';
+      sub.textContent = state.randStatus === 'checking'
+        ? (state.randCountdown > 0 ? `Reading after ${state.randCountdown}s...` : 'Reading Random...')
+        : 'Waiting for 1 confirmed win';
     } else if (isWaitMismatch) {
       chamber.className = 'nx-chamber hold';
       orb.className = 'nx-orb wait'; orb.textContent = 'W';
@@ -1796,21 +1761,29 @@
       word.className = 'nx-sig-word idle'; word.textContent = 'WAIT';
     }
 
-    // Dynamic Level LED Rail
+    // Round + Dynamic Level LED Rail
     const railEl = document.getElementById('nx-rail');
-    const sched = buildLevelSchedule(state.sessionPool, cfg.levels, cfg.mult, cfg.holdStep3);
-    railEl.innerHTML = sched.map(slot => {
+    const activePlan = state.round === 2 ? state.r2Plan : state.r1Plan;
+    const rBadge = `<div class="nx-rbadge${state.round === 2 ? ' r2' : ''}">${isWaitWin ? 'R2·W' : 'R' + state.round}</div>`;
+    const nodesHtml = Array.from({ length: cfg.levels }, (_, i) => {
       const cls = ['nx-node'];
-      if (slot.isHold) cls.push('wait-slot');
-      if (slot.step < state.step) cls.push('done');
-      if (slot.step === state.step) cls.push('active');
-      return `<div class="${cls.join(' ')}" title="₹${slot.stake}">${slot.label}</div>`;
+      if (isWaitWin) cls.push('waiting');
+      else {
+        if (i < state.level) cls.push('done');
+        if (i === state.level) {
+          cls.push('active');
+          if (state.round === 2) cls.push('r2-act');
+        }
+      }
+      const amt = activePlan[i] || 0;
+      return `<div class="${cls.join(' ')}" title="₹${amt}">${i + 1}</div>`;
     }).join('');
+    railEl.innerHTML = rBadge + nodesHtml;
 
     // Stats
     document.getElementById('nx-pool').textContent = '₹' + fmt(state.sessionPool);
     document.getElementById('nx-bal').textContent = '₹' + fmt(state.balance);
-    document.getElementById('nx-bet').textContent = (isHoldSlot || isWaitMismatch)
+    document.getElementById('nx-bet').textContent = (isWaitWin || isWaitMismatch)
       ? 'WAIT'
       : '₹' + fmt(state.pendingBet ? state.pendingBet.stake : currentStake());
 
@@ -1818,7 +1791,8 @@
     pnlEl.textContent = (state.pnl >= 0 ? '+₹' : '−₹') + fmt(Math.abs(state.pnl));
     pnlEl.style.color = state.pnl > 0 ? '#34d399' : state.pnl < 0 ? '#f87171' : '#f8fafc';
 
-    document.getElementById('nx-step').textContent = isHoldSlot ? 'HOLD' : `${state.step + 1}/${cfg.levels}`;
+    document.getElementById('nx-step-lbl').textContent = isWaitWin ? 'R2 WAIT' : `R${state.round} LVL`;
+    document.getElementById('nx-step').textContent = isWaitWin ? 'HOLD' : `${state.level + 1}/${cfg.levels}`;
 
     const startBtn = document.getElementById('nx-start');
     startBtn.textContent = state.running ? '■ STOP' : '▶ START';
@@ -1839,7 +1813,8 @@
           ? `<span class="${r.confirmPick === 'B' ? 'nx-b' : 'nx-s'}">${r.confirmPick}</span>${srcCh ? `<span class="nx-src">·${srcCh}</span>` : ''}`
           : `<span class="nx-skip">W</span>`;
         const stCls = r.status === 'WIN' ? 'nx-w' : (r.status === 'LOSS' ? 'nx-l' : 'nx-skip');
-        const betStr = r.isBet ? '₹' + fmt(r.stake) : (r.isHold ? 'HOLD' : '—');
+        const rPrefix = r.isBet && r.round === 2 ? `<span class="nx-rtag">R2</span>` : '';
+        const betStr = r.isBet ? `${rPrefix}₹${fmt(r.stake)}` : (r.isHold ? 'HOLD' : '—');
         return `
           <tr>
             <td>#${shortP(r.period)}</td>
@@ -1867,7 +1842,9 @@
       if (liveBal !== null) {
         const hadZero = state.balance <= 0;
         state.balance = liveBal;
-        if (hadZero && state.step === 0) resetCyclePool();
+        if (hadZero && state.round === 1 && state.level === 0 && !state.waitingVirtualWin) {
+          resetCyclePool();
+        }
       }
     }
 
@@ -1877,7 +1854,7 @@
     const elapsed = cfg.roundSec - secLeft;
     state.lastTargetPer = targetPer;
 
-    // 1. Settle Active Bet
+    // 1. Settle Active Bet (Round 1 or Round 2)
     let settled = false;
     if (state.pendingBet && gtePeriod(newest.period, state.pendingBet.period)) {
       const matched = allFound.find(x => x.period === state.pendingBet.period);
@@ -1890,16 +1867,27 @@
           state.pnl = +(state.pnl + profit).toFixed(2);
           state.wins++;
           resetCyclePool();
-          showToast(`WIN +₹${fmt(profit)} · Reset`);
+          showToast(`WIN +₹${fmt(profit)} · R1 Reset`);
         } else {
           state.pnl = +(state.pnl - b.stake).toFixed(2);
           state.losses++;
-          if (state.step + 1 >= cfg.levels) {
-            resetCyclePool();
-            stopBot(`All ${cfg.levels} levels ended — Stopped`);
+          if (b.round === 1) {
+            if (state.level + 1 >= cfg.levels) {
+              // Round 1 exhausted -> pause betting until 1 virtual win occurs, then start Round 2
+              state.round = 2;
+              state.level = 0;
+              state.waitingVirtualWin = true;
+              showToast('R1 ended — Waiting 1 Win');
+            } else {
+              state.level += 1;
+            }
           } else {
-            state.step += 1;
-            if (isHoldIndex(state.step)) showToast('Step 3: Hold round');
+            if (state.level + 1 >= cfg.levels) {
+              resetCyclePool();
+              stopBot('R2 ended — Auto Stopped');
+            } else {
+              state.level += 1;
+            }
           }
         }
         pushHistory({
@@ -1912,6 +1900,7 @@
           resNum: matched.num,
           resSize: matched.size,
           stake: b.stake,
+          round: b.round,
           isBet: true,
           isHold: false,
           status: won ? 'WIN' : 'LOSS',
@@ -1922,7 +1911,7 @@
       state.lastEval = null;
     }
 
-    // 2. Settle Passive Evaluation / Hold / Mismatch Skip
+    // 2. Settle Passive Evaluation / Virtual Win Wait (before Round 2)
     if (!settled && state.lastEval && gtePeriod(newest.period, state.lastEval.period)) {
       const matched = allFound.find(x => x.period === state.lastEval.period);
       if (matched) {
@@ -1935,13 +1924,14 @@
           if (won) state.wins++;
           else state.losses++;
 
-          if (state.running && ev.isWaitStep) {
+          if (state.running && ev.isVirtualWait) {
             if (won) {
-              resetCyclePool();
-              showToast('Hold passed · Reset');
+              state.waitingVirtualWin = false;
+              state.round = 2;
+              state.level = 0;
+              showToast('1 Win hit — Round 2 ON');
             } else {
-              state.step = Math.min(cfg.levels - 1, state.step + 1);
-              showToast(`Hold missed · Step ${state.step + 1}`);
+              showToast('Wait loss — Waiting 1 Win');
             }
           }
         }
@@ -1956,8 +1946,9 @@
           resNum: matched.num,
           resSize: matched.size,
           stake: 0,
+          round: state.round,
           isBet: false,
-          isHold: !!(ev.isWaitStep && ev.confirmPick),
+          isHold: !!(ev.isVirtualWait && ev.confirmPick),
           status,
         });
       }
@@ -1979,6 +1970,7 @@
       state.randCountdown = 0;
       state.randNum = null;
       state.randPick = null;
+      state.rawConfirmPick = null;
       state.confirmPick = null;
       state.confirmSource = null;
 
@@ -1989,7 +1981,7 @@
         patPick: state.patPick,
         confirmPick: null,
         confirmSource: null,
-        isWaitStep: state.running && isHoldIndex(state.step),
+        isVirtualWait: state.running && state.waitingVirtualWin,
       };
 
       if (state.running && state.pnl >= cfg.targetProfit) {
@@ -1997,7 +1989,7 @@
       }
     }
 
-    // 4. Auto-Click Random Button once per period (5s bubble wait built-in)
+    // 4. Auto-Click Random Button once per period (5s bubble wait)
     if (
       cfg.randAutoScan &&
       state.predReady &&
@@ -2011,12 +2003,12 @@
       triggerRandomCheck(targetPer, false);
     }
 
-    // 5. Auto-Bet on TRIPLE / MATCH / PATTERN (after Random completes or safe error-fallback)
+    // 5. Auto-Bet when confirmed signal exists and NOT in virtual-win wait mode
     const randResolved = state.randStatus === 'done' || (state.randStatus === 'error' && state.confirmSource === 'PATTERN');
     if (
       state.running &&
+      !state.waitingVirtualWin &&
       state.confirmPick &&
-      !isHoldIndex(state.step) &&
       !state.pendingBet &&
       !state.uiBusy &&
       state.randPeriod === targetPer &&
@@ -2060,7 +2052,9 @@
     start: () => startBot(),
     stop: () => stopBot('Auto Bot Stopped'),
     betOnce: () => {
-      if (state.confirmPick && state.lastTargetPer && (!state.pendingBet || state.pendingBet.period !== state.lastTargetPer)) {
+      if (state.waitingVirtualWin) {
+        showToast('Waiting for 1 win');
+      } else if (state.confirmPick && state.lastTargetPer && (!state.pendingBet || state.pendingBet.period !== state.lastTargetPer)) {
         placeBet(state.lastTargetPer, state.confirmPick, true);
       } else {
         showToast('No confirmed signal yet');
