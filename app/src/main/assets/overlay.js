@@ -1,11 +1,10 @@
 /*
- * APEX 3D AI – Android WebView Floating Console
+ * APEX 3D AI – Dual-Confirm (Predictor + Random Match), Custom Levels & Multi-Game URL Console
  * Public API: window.ASOverlay.{togglePanel, start, stop, betOnce, setSource, _remount}
  */
 (function () {
   'use strict';
 
-  // Re-injection guard (SPA routes / repeated onPageFinished)
   if (window.ASOverlay) {
     if (!document.getElementById('as-root')) window.ASOverlay._remount();
     return;
@@ -14,25 +13,29 @@
   /* ============================ Config & Storage ============================ */
   const MAX_HISTORY = 200;
   const PAYOUT = 0.96;
-  const MIN_ELAPSED_SEC = 10;
-  const DELAY_MIN_MS = 2000;
-  const DELAY_MAX_MS = 5000;
-  const CUTOFF_SEC = 5;
+  const RAND_START_ELAPSED = 2;    // Random check starts 2s into round
+  const RAND_MIN_SEC_LEFT = 9;     // Don't click Random if <=9s left
+  const BET_MIN_ELAPSED = 8;       // Earliest auto-bet after match
+  const CUTOFF_SEC = 5;            // Never click confirm at <=5s
 
-  const LS_CFG = 'as_3d_cfg_v1';
+  const LS_CFG = 'as_3d_cfg_v2';
   const LS_POS = 'as_3d_pos_v1';
-  const LS_UI = 'as_3d_ui_v1';
-  const LS_HIST = 'as_3d_hist_v1';
+  const LS_UI = 'as_3d_ui_v2';
+  const LS_HIST = 'as_3d_hist_v2';
+  const LS_GAMES = 'as_3d_games_v1';
 
   const ROW_RE = /(20\d{10,})\s+(\d)\s+(Big|Small)/gi;
   const BAL_RE = /[₹]\s*([\d,]+\.?\d*)/;
 
   const DEFAULTS = {
     realMode: false,      // Default SIM for safe check; tap badge to switch REAL
-    playPct: 50,          // % of current balance distributed across 4 paid bets (5-step cycle)
+    playPct: 50,          // % of current balance distributed across paid levels
+    levels: 5,            // Default 5; customizable to any integer (1..50)
+    holdStep3: true,      // If true & levels >= 4, step 3 (index 2) is HOLD (no stake)
     mult: 2,              // 2 = 2X, 3 = 3X
     targetProfit: 500,    // Auto-stop profit target (Rs)
-    roundSec: 30,         // 30s or 60s
+    roundSec: 30,         // 30 or 60
+    randAutoScan: true,   // Auto-click Random button once per period
     simBalance: 1000,
   };
 
@@ -52,29 +55,76 @@
     try { localStorage.setItem(key, JSON.stringify(val)); } catch (e) {}
   }
 
+  function escapeHtml(str) {
+    return String(str == null ? '' : str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function normalizeUrl(raw) {
+    const u = String(raw || '').trim();
+    if (!u) return '';
+    if (/^https?:\/\//i.test(u)) return u;
+    return 'https://' + u;
+  }
+
+  function shortUrl(u) {
+    try {
+      const p = new URL(u);
+      const tail = (p.pathname + p.hash).slice(0, 26);
+      return p.hostname.replace(/^www\./, '') + (tail.length > 1 ? tail : '');
+    } catch (e) {
+      return String(u || '').slice(0, 32);
+    }
+  }
+
+  function loadGames() {
+    const list = lsGet(LS_GAMES, []);
+    if (list.length === 0 && /^https?:\/\//i.test(window.location.href)) {
+      const init = [{ name: 'Game 1 (Current)', url: window.location.href }];
+      lsSet(LS_GAMES, init);
+      return init;
+    }
+    return list;
+  }
+
   let cfg = lsGet(LS_CFG, Object.assign({}, DEFAULTS));
+  cfg.levels = Math.max(1, Math.min(50, Math.floor(Number(cfg.levels) || 5)));
+  cfg.mult = Number(cfg.mult) === 3 ? 3 : 2;
+
   let uiState = lsGet(LS_UI, { min: false, hidden: false, showHist: true });
+  let games = loadGames();
   const savedHist = lsGet(LS_HIST, { rows: [], wins: 0, losses: 0 });
 
   const state = {
     running: false,
-    step: 0,              // 0: B1, 1: B2, 2: WAIT, 3: B3, 4: B4
+    step: 0,              // 0 .. cfg.levels - 1
     sessionPool: 0,
     balance: cfg.simBalance,
     pnl: 0,
     wins: Number(savedHist.wins) || 0,
     losses: Number(savedHist.losses) || 0,
     historyLog: Array.isArray(savedHist.rows) ? savedHist.rows.slice(0, MAX_HISTORY) : [],
-    pendingBet: null,     // { period, pick, stake, real, step }
-    lastPred: null,       // { period, pick, ready, isWaitStep }
+    pendingBet: null,     // { period, pick, predPick, randPick, randNum, stake, real, step }
+    lastEval: null,       // { period, predPick, randPick, randNum, confirmPick, isWaitStep }
     lastAnalyzedPeriod: null,
-    isPlacing: false,
-    currentPick: null,    // 'B' | 'S' | null
-    ready: false,
+    lastTargetPer: null,
+    predPick: null,       // 'B' | 'S' | null
+    predReady: false,
+    randPeriod: null,
+    randStatus: 'idle',   // 'idle' | 'checking' | 'done' | 'error'
+    randNum: null,
+    randPick: null,       // 'B' | 'S' | null
+    confirmPick: null,    // 'B' | 'S' | null (only non-null when predPick === randPick)
+    uiBusy: false,        // mutex for Random check / Real bet popup
   };
 
   let root = null;
   let showSettings = false;
+  let showGames = false;
   let loopTimer = null;
 
   /* ============================ Helpers ============================ */
@@ -82,6 +132,7 @@
   const sleep = ms => new Promise(r => setTimeout(r, ms));
   const fmt = n => Number(n || 0).toLocaleString('en-IN', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
   const keepAwake = on => { try { window.AndroidSuite && window.AndroidSuite.setKeepScreenOn(on); } catch (e) {} };
+  const appScope = () => document.getElementById('app') || document.body;
 
   function nextPeriod(p) {
     try { return (BigInt(p) + 1n).toString(); }
@@ -122,32 +173,50 @@
   function pushHistory(row) {
     if (state.historyLog.some(r => r.period === row.period)) return;
     state.historyLog.unshift(row);
-    if (state.historyLog.length > MAX_HISTORY) {
-      state.historyLog.length = MAX_HISTORY;
-    }
+    if (state.historyLog.length > MAX_HISTORY) state.historyLog.length = MAX_HISTORY;
     saveHistory();
   }
 
-  /* ===================== 5-Step / 4-Bet Plan ===================== */
-  // Step 0 -> stakes[0] (B1)
-  // Step 1 -> stakes[1] (B2)
-  // Step 2 -> WAIT (0)
-  // Step 3 -> stakes[2] (B3)
-  // Step 4 -> stakes[3] (B4)
-  function getFourBetPlan(pool, mult) {
-    const safePool = Math.max(0, Number(pool) || 0);
-    const m = Math.max(1, Number(mult) || 2);
-    const weights = [1, m, m * m, m * m * m];
-    const wSum = weights.reduce((a, b) => a + b, 0);
-    return weights.map(w => Math.max(1, Math.floor((safePool * w) / wSum)));
+  function isVisible(el) {
+    if (!el || el.closest('#as-root')) return false;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 8 || rect.height < 8) return false;
+    const st = window.getComputedStyle(el);
+    return st.display !== 'none' && st.visibility !== 'hidden' && parseFloat(st.opacity) > 0.1;
   }
 
-  function stepToBetIdx(step) {
-    if (step === 0) return 0;
-    if (step === 1) return 1;
-    if (step === 3) return 2;
-    if (step === 4) return 3;
-    return -1; // step 2 is WAIT
+  /* ===================== Dynamic N-Level Plan ===================== */
+  function isHoldIndex(stepIdx) {
+    return !!cfg.holdStep3 && cfg.levels >= 4 && stepIdx === 2;
+  }
+
+  function buildLevelSchedule(pool, levels, mult, hold3) {
+    const L = Math.max(1, Math.min(50, Math.floor(Number(levels) || 5)));
+    const M = Number(mult) === 3 ? 3 : 2;
+    const useHold = !!hold3 && L >= 4;
+    const paidCount = useHold ? L - 1 : L;
+    const safePool = Math.max(0, Number(pool) || 0);
+
+    // Avoid float overflow when user picks high level count (e.g., 25+ levels)
+    const weights = [];
+    let wSum = 0;
+    for (let i = 0; i < paidCount; i++) {
+      const w = Math.pow(M, Math.min(i, 40));
+      weights.push(w);
+      wSum += w;
+    }
+
+    const paidStakes = weights.map(w => Math.max(1, Math.floor((safePool * w) / (wSum || 1))));
+    const slots = [];
+    let paidIdx = 0;
+    for (let s = 0; s < L; s++) {
+      if (useHold && s === 2) {
+        slots.push({ step: s, label: 'W', isHold: true, stake: 0 });
+      } else {
+        slots.push({ step: s, label: String(s + 1), isHold: false, stake: paidStakes[paidIdx++] || 1 });
+      }
+    }
+    return slots;
   }
 
   function resetCyclePool() {
@@ -157,19 +226,20 @@
   }
 
   function currentStake() {
-    const idx = stepToBetIdx(state.step);
-    if (idx < 0) return 0;
+    if (isHoldIndex(state.step)) return 0;
     if (state.sessionPool <= 0 && state.balance > 0) {
       state.sessionPool = +((state.balance * cfg.playPct) / 100).toFixed(2);
     }
-    const plan = getFourBetPlan(state.sessionPool, cfg.mult);
-    return plan[idx] || 1;
+    const sched = buildLevelSchedule(state.sessionPool, cfg.levels, cfg.mult, cfg.holdStep3);
+    const slot = sched[Math.min(state.step, sched.length - 1)];
+    return slot ? slot.stake : 1;
   }
 
   /* ========================== DOM Scraper ========================== */
   function scrapeAllRows() {
-    if (!document.body) return [];
-    const text = document.body.innerText || '';
+    const scope = appScope();
+    if (!scope) return [];
+    const text = scope.innerText || '';
     const found = [];
     const seen = new Set();
     let m;
@@ -195,40 +265,45 @@
   }
 
   function scrapeBalance() {
-    if (!document.body) return null;
-    const text = document.body.innerText || '';
-    const m = text.match(BAL_RE);
+    const scope = appScope();
+    if (!scope) return null;
+    const els = scope.querySelectorAll('[class*="balance"], [class*="Balance"], [class*="Wallet"], #bal');
+    for (let i = 0; i < els.length; i++) {
+      if (els[i].closest('#as-root')) continue;
+      const txt = els[i].innerText || '';
+      const m = txt.match(BAL_RE);
+      if (m) {
+        const val = parseFloat(m[1].replace(/,/g, ''));
+        if (!isNaN(val) && val >= 0) return val;
+      }
+    }
+    const m = (scope.innerText || '').match(BAL_RE);
     if (m) {
       const val = parseFloat(m[1].replace(/,/g, ''));
-      if (!isNaN(val)) return val;
-    }
-    const els = document.querySelectorAll('[class*="balance"], [class*="Balance"], #bal');
-    for (let i = 0; i < els.length; i++) {
-      const el = els[i];
-      if (el.closest('#as-root')) continue;
-      const val = parseFloat((el.innerText || '').replace(/[^\d.]/g, ''));
       if (!isNaN(val) && val >= 0) return val;
     }
     return null;
   }
 
   function scrapeTimerSec() {
-    const el = document.querySelector('.TimeLeft__C-time, [class*="TimeLeft"], #timer');
-    if (el && !el.closest('#as-root')) {
-      const d = (el.innerText || '').replace(/[^\d]/g, '');
-      if (d.length >= 4) {
-        const mm = parseInt(d.slice(-4, -2), 10) || 0;
-        const ss = parseInt(d.slice(-2), 10) || 0;
-        const total = mm * 60 + ss;
-        if (total >= 0 && total <= 300) return total;
+    const scope = appScope();
+    if (scope) {
+      const el = scope.querySelector('.TimeLeft__C-time, [class*="TimeLeft"], #timer');
+      if (el && !el.closest('#as-root')) {
+        const d = (el.innerText || '').replace(/[^\d]/g, '');
+        if (d.length >= 4) {
+          const mm = parseInt(d.slice(-4, -2), 10) || 0;
+          const ss = parseInt(d.slice(-2), 10) || 0;
+          const total = mm * 60 + ss;
+          if (total >= 0 && total <= 300) return total;
+        }
       }
     }
     return cfg.roundSec - (Math.floor(Date.now() / 1000) % cfg.roundSec);
   }
 
-  /* ========================== Signal Core ========================== */
-  // Runs silently under the hood; never exposed on the UI
-  function computeSignal(newestFirstRows, targetPer) {
+  /* ===================== Internal Signal Core ===================== */
+  function computePredictorSignal(newestFirstRows, targetPer) {
     if (!newestFirstRows || newestFirstRows.length < 5 || !targetPer) {
       return { ready: false, pick: null };
     }
@@ -236,23 +311,198 @@
     if (!digits) return { ready: false, pick: null };
 
     const pLast = Number(digits.slice(-1));
-    const fifthNum = Number(newestFirstRows[4].num); // 5th latest result
+    const fifthNum = Number(newestFirstRows[4].num);
     const basePick = singleDigit(pLast + fifthNum) >= 5 ? 'B' : 'S';
     const isOddPeriod = (pLast % 2) === 1;
     const pick = isOddPeriod ? basePick : (basePick === 'B' ? 'S' : 'B');
-
     return { ready: true, pick };
+  }
+
+  /* ================= Random Button Auto-Scan & Cancel ================= */
+  function findRandomBtn() {
+    const scope = appScope();
+    if (!scope) return null;
+    const exact = scope.querySelector('.Betting__C-multiple-l');
+    if (exact && isVisible(exact)) return exact;
+
+    const candidates = scope.querySelectorAll('div, button, span');
+    for (let i = 0; i < candidates.length; i++) {
+      const el = candidates[i];
+      if (!isVisible(el)) continue;
+      if ((el.innerText || '').trim().toLowerCase() === 'random') {
+        return el;
+      }
+    }
+    return null;
+  }
+
+  function findActivePopup() {
+    const popups = document.querySelectorAll('.van-popup, [class*="Betting__Popup"], [class*="popup"]');
+    for (let i = 0; i < popups.length; i++) {
+      const p = popups[i];
+      if (!isVisible(p)) continue;
+      const txt = p.innerText || '';
+      if (/Select\s+[0-9]/i.test(txt) || /Total\s+amount/i.test(txt) || /Cancel/i.test(txt)) {
+        return p;
+      }
+    }
+    return null;
+  }
+
+  function readSelectDigitFromPopup(popupEl) {
+    if (popupEl) {
+      const m = (popupEl.innerText || '').match(/\bSelect\s+([0-9])\b/i);
+      if (m) return parseInt(m[1], 10);
+    }
+    // Fallback scan for visible text node matching "Select X"
+    const nodes = document.querySelectorAll('div, span, p');
+    for (let i = 0; i < nodes.length; i++) {
+      const el = nodes[i];
+      if (!isVisible(el)) continue;
+      const t = (el.innerText || '').trim();
+      if (t.length <= 16) {
+        const m = t.match(/^Select\s+([0-9])$/i);
+        if (m) return parseInt(m[1], 10);
+      }
+    }
+    return null;
+  }
+
+  function findCancelBtn(popupEl) {
+    const searchRoot = popupEl || document;
+    const direct = searchRoot.querySelector('.Betting__Popup-foot-c, [class*="foot-c"]');
+    if (direct && isVisible(direct)) return direct;
+
+    const btns = searchRoot.querySelectorAll('div, button, span');
+    for (let i = 0; i < btns.length; i++) {
+      const el = btns[i];
+      if (!isVisible(el)) continue;
+      if ((el.innerText || '').trim().toLowerCase() === 'cancel') return el;
+    }
+    return null;
+  }
+
+  async function closeGamePopup() {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const pop = findActivePopup();
+      if (!pop) return true;
+      const cancelBtn = findCancelBtn(pop);
+      if (cancelBtn) {
+        cancelBtn.click();
+      } else {
+        const overlay = document.querySelector('.van-overlay');
+        if (overlay && isVisible(overlay)) overlay.click();
+      }
+      await sleep(300);
+    }
+    return !findActivePopup();
+  }
+
+  function updateConfirmMatch() {
+    if (state.predReady && state.predPick && state.randStatus === 'done' && state.randPick) {
+      state.confirmPick = (state.predPick === state.randPick) ? state.predPick : null;
+    } else {
+      state.confirmPick = null;
+    }
+
+    if (state.lastEval && state.lastEval.period === state.lastTargetPer) {
+      state.lastEval.predPick = state.predPick;
+      state.lastEval.randPick = state.randPick;
+      state.lastEval.randNum = state.randNum;
+      state.lastEval.confirmPick = state.confirmPick;
+    }
+  }
+
+  async function triggerRandomCheck(targetPer, isManual) {
+    if (state.uiBusy || state.pendingBet) return false;
+    if (!isManual && state.randPeriod === targetPer && (state.randStatus === 'checking' || state.randStatus === 'done' || state.randStatus === 'error')) {
+      return false;
+    }
+    if (scrapeTimerSec() <= (isManual ? 6 : RAND_MIN_SEC_LEFT)) {
+      if (isManual) showToast('Low time for Random');
+      return false;
+    }
+
+    const randBtn = findRandomBtn();
+    if (!randBtn) {
+      if (isManual) showToast('Random button not found');
+      return false;
+    }
+
+    state.uiBusy = true;
+    state.randPeriod = targetPer;
+    state.randStatus = 'checking';
+    state.randNum = null;
+    state.randPick = null;
+    state.confirmPick = null;
+    renderUI();
+
+    try {
+      // If a leftover popup is already open showing Select X, close first
+      if (findActivePopup()) await closeGamePopup();
+
+      randBtn.click();
+
+      // Poll up to 4.8s because Random runs a quick digit animation before opening popup
+      let digit = null;
+      let popEl = null;
+      for (let i = 0; i < 24; i++) {
+        await sleep(200);
+        if (state.lastTargetPer && state.lastTargetPer !== targetPer) {
+          await closeGamePopup();
+          return false;
+        }
+        popEl = findActivePopup();
+        digit = readSelectDigitFromPopup(popEl);
+        if (digit !== null) break;
+      }
+
+      if (digit === null) {
+        await closeGamePopup();
+        state.randStatus = 'error';
+        showToast('Random read failed — tap RAND');
+        return false;
+      }
+
+      // Close popup cleanly so we don't bet on the raw number
+      await sleep(260);
+      await closeGamePopup();
+
+      if (state.lastTargetPer && state.lastTargetPer !== targetPer) return false;
+
+      state.randNum = digit;
+      state.randPick = digit >= 5 ? 'B' : 'S';
+      state.randStatus = 'done';
+      updateConfirmMatch();
+
+      if (state.confirmPick) {
+        showToast(`MATCH! ${state.confirmPick === 'B' ? 'BIG' : 'SMALL'} (Rand ${digit})`);
+      } else {
+        showToast(`Mismatch (Rand ${digit} ${state.randPick}) — WAIT`);
+      }
+      return true;
+    } catch (e) {
+      await closeGamePopup();
+      state.randStatus = 'error';
+      return false;
+    } finally {
+      state.uiBusy = false;
+      renderUI();
+    }
   }
 
   /* ======================= Vue/Vant AutoClicker ======================= */
   async function executeRealBet(pickSize, amount, targetPeriod, isManual) {
     const label = pickSize === 'B' ? 'BIG' : 'SMALL';
-    state.isPlacing = true;
+    state.uiBusy = true;
     try {
       if (!isManual) {
-        const waitMs = randMs(DELAY_MIN_MS, DELAY_MAX_MS);
-        showToast(`Waiting ${(waitMs / 1000).toFixed(1)}s...`);
-        await sleep(waitMs);
+        const leftNow = scrapeTimerSec();
+        if (leftNow > 11) {
+          const waitMs = randMs(1200, Math.min(3500, (leftNow - 8) * 1000));
+          showToast(`Wait ${(waitMs / 1000).toFixed(1)}s...`);
+          await sleep(waitMs);
+        }
         if (!state.running) return false;
       }
 
@@ -262,14 +512,18 @@
         return false;
       }
 
+      // Ensure no Random popup is left open
+      if (findActivePopup()) await closeGamePopup();
+
+      const scope = appScope();
       const sel = pickSize === 'B' ? '.Betting__C-foot-b, .bbig' : '.Betting__C-foot-s, .bsm';
-      let betBtn = document.querySelector(sel);
+      let betBtn = scope.querySelector(sel);
       if (!betBtn) {
-        const all = document.querySelectorAll('div, button');
+        const all = scope.querySelectorAll('div, button');
         for (let i = 0; i < all.length; i++) {
           const el = all[i];
-          if (el.closest('#as-root')) continue;
-          if (el.innerText && el.innerText.trim().toUpperCase() === label && el.offsetHeight > 10) {
+          if (!isVisible(el)) continue;
+          if ((el.innerText || '').trim().toUpperCase() === label && el.offsetHeight > 12) {
             betBtn = el;
             break;
           }
@@ -281,17 +535,16 @@
       }
 
       betBtn.click();
-      await sleep(randMs(320, 650));
+      await sleep(randMs(320, 620));
 
-      const inputs = document.querySelectorAll('input.van-stepper__input, input[type="tel"], input[type="number"], input');
+      const popup = findActivePopup() || scope;
+      const inputs = popup.querySelectorAll('input.van-stepper__input, input[type="tel"], input[type="number"], input');
       let activeInput = null;
       for (let i = 0; i < inputs.length; i++) {
         const inp = inputs[i];
-        if (inp.closest('#as-root')) continue;
-        if (inp.offsetParent !== null && inp.type !== 'hidden') {
-          activeInput = inp;
-          break;
-        }
+        if (!isVisible(inp) || inp.type === 'hidden') continue;
+        activeInput = inp;
+        break;
       }
 
       if (activeInput) {
@@ -303,15 +556,15 @@
         activeInput.dispatchEvent(new Event('change', { bubbles: true }));
       }
 
-      await sleep(randMs(320, 650));
+      await sleep(randMs(320, 600));
 
-      const btns = document.querySelectorAll('.but-amount, .van-button--normal, button, div[class*="confirm"]');
+      const btns = popup.querySelectorAll('.but-amount, .van-button--normal, button, div[class*="confirm"]');
       let confirmBtn = null;
       for (let i = 0; i < btns.length; i++) {
         const b = btns[i];
-        if (b.closest('#as-root')) continue;
+        if (!isVisible(b)) continue;
         const txt = (b.innerText || '').toLowerCase();
-        if (b.offsetParent !== null && (txt.includes('total amount') || txt.includes('confirm') || b.classList.contains('but-amount'))) {
+        if (txt.includes('total amount') || txt.includes('confirm') || b.classList.contains('but-amount')) {
           confirmBtn = b;
           break;
         }
@@ -324,18 +577,23 @@
       }
 
       showToast('Confirm button not found');
+      await closeGamePopup();
       return false;
     } catch (e) {
       return false;
     } finally {
-      state.isPlacing = false;
+      state.uiBusy = false;
     }
   }
 
   function placeBet(targetPeriod, pick, isManual) {
-    if (state.isPlacing) return;
-    if (state.step === 2) {
-      if (isManual) showToast('Hold phase active');
+    if (state.uiBusy) return;
+    if (!pick) {
+      if (isManual) showToast('No match — WAIT');
+      return;
+    }
+    if (isHoldIndex(state.step)) {
+      if (isManual) showToast('Hold step active');
       return;
     }
     if (state.step === 0 && state.sessionPool <= 0) resetCyclePool();
@@ -347,16 +605,22 @@
       return;
     }
 
-    const betObj = { period: targetPeriod, pick, stake, real: cfg.realMode, step: state.step };
+    const betObj = {
+      period: targetPeriod,
+      pick,
+      predPick: state.predPick,
+      randPick: state.randPick,
+      randNum: state.randNum,
+      stake,
+      real: cfg.realMode,
+      step: state.step,
+    };
     state.pendingBet = betObj;
-    state.lastPred = { period: targetPeriod, pick, ready: true, isWaitStep: false };
 
     if (cfg.realMode) {
       executeRealBet(pick, stake, targetPeriod, isManual).then(ok => {
         if (!ok && state.pendingBet === betObj) {
-          // Revert active bet so passive tracking stays intact without advancing cycle step
           state.pendingBet = null;
-          state.lastPred = { period: targetPeriod, pick, ready: true, isWaitStep: false };
           renderUI();
         }
       });
@@ -371,9 +635,6 @@
     if (state.running) return;
     if (state.step === 0) resetCyclePool();
     state.running = true;
-    if (state.lastPred && state.lastPred.ready && state.step === 2) {
-      state.lastPred.isWaitStep = true;
-    }
     keepAwake(true);
     showToast(cfg.realMode ? 'Auto Bot ON (REAL)' : 'Auto Bot ON (SIM)');
     renderUI();
@@ -412,7 +673,7 @@
       }
       @keyframes nxLed {
         0%, 100% { opacity: 1; }
-        50% { opacity: 0.38; }
+        50% { opacity: 0.35; }
       }
       @keyframes nxSheen {
         0% { transform: translateX(-140%) skewX(-22deg); }
@@ -426,10 +687,10 @@
 
       #as-root {
         position: fixed !important;
-        top: 60px;
+        top: 56px;
         right: 8px;
-        width: 256px !important;
-        max-height: 84vh;
+        width: 262px !important;
+        max-height: 85vh;
         overflow-y: auto;
         overflow-x: hidden;
         z-index: 999999 !important;
@@ -444,7 +705,6 @@
       }
       #as-root::-webkit-scrollbar { width: 3px; }
       #as-root::-webkit-scrollbar-thumb { background: #475569; border-radius: 6px; }
-
       #as-root.as-hidden { display: none !important; }
 
       /* Minimized 3D Floating Orb */
@@ -481,19 +741,11 @@
       }
       .nx-mini-orb.small {
         background: radial-gradient(circle at 32% 28%, #e0f2fe 0%, #38bdf8 30%, #0369a1 76%, #062136 100%);
-        box-shadow:
-          0 8px 18px rgba(0,0,0,0.72),
-          0 0 18px rgba(56,189,248,0.55),
-          inset 0 2px 4px rgba(255,255,255,0.6),
-          inset 0 -5px 8px rgba(0,0,0,0.45);
+        box-shadow: 0 8px 18px rgba(0,0,0,0.72), 0 0 18px rgba(56,189,248,0.55), inset 0 2px 4px rgba(255,255,255,0.6), inset 0 -5px 8px rgba(0,0,0,0.45);
       }
       .nx-mini-orb.wait {
         background: radial-gradient(circle at 32% 28%, #fef3c7 0%, #d97706 38%, #451a03 82%, #1c0c02 100%);
-        box-shadow:
-          0 8px 18px rgba(0,0,0,0.72),
-          0 0 16px rgba(251,191,36,0.5),
-          inset 0 2px 4px rgba(255,255,255,0.45),
-          inset 0 -5px 8px rgba(0,0,0,0.5);
+        box-shadow: 0 8px 18px rgba(0,0,0,0.72), 0 0 16px rgba(251,191,36,0.5), inset 0 2px 4px rgba(255,255,255,0.45), inset 0 -5px 8px rgba(0,0,0,0.5);
       }
       .nx-mini-orb.idle {
         background: radial-gradient(circle at 32% 28%, #94a3b8 0%, #334155 48%, #0f172a 90%);
@@ -502,15 +754,8 @@
       .nx-mini-orb::after {
         content: '';
         position: absolute;
-        top: 6px;
-        left: 9px;
-        width: 14px;
-        height: 8px;
-        border-radius: 50%;
-        background: rgba(255,255,255,0.55);
-        filter: blur(1px);
-        transform: rotate(-28deg);
-        pointer-events: none;
+        top: 6px; left: 9px; width: 14px; height: 8px; border-radius: 50%;
+        background: rgba(255,255,255,0.55); filter: blur(1px); transform: rotate(-28deg); pointer-events: none;
       }
 
       /* Main 3D Extruded Hardware Chassis */
@@ -528,26 +773,18 @@
           0 0 26px rgba(245,158,11,0.14),
           inset 0 1px 0 rgba(255,255,255,0.2),
           inset 0 -3px 8px rgba(0,0,0,0.55);
-        transform: rotateX(2deg);
-        transform-style: preserve-3d;
+        transform: rotateX(1.5deg);
         overflow: hidden;
         color: #f8fafc;
       }
-      .nx-chassis::before {
-        content: '';
-        position: absolute;
-        inset: 0;
-        background: linear-gradient(135deg, rgba(255,255,255,0.08) 0%, transparent 38%, transparent 100%);
-        pointer-events: none;
-      }
 
-      /* 3D Metallic Header */
+      /* Header */
       .nx-head {
         position: relative;
         display: flex;
         align-items: center;
         gap: 6px;
-        padding: 8px 10px 7px 10px;
+        padding: 7px 9px;
         background: linear-gradient(180deg, #273452 0%, #151e33 55%, #0d1424 100%);
         border-bottom: 1.5px solid rgba(245,158,11,0.38);
         box-shadow: 0 3px 10px rgba(0,0,0,0.45), inset 0 1px 0 rgba(255,255,255,0.24);
@@ -564,530 +801,306 @@
         pointer-events: none;
       }
       .nx-gem {
-        width: 22px;
-        height: 22px;
-        border-radius: 7px;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        font-size: 11px;
-        font-weight: 900;
-        color: #1c1002;
+        width: 21px; height: 21px; border-radius: 7px;
+        display: flex; align-items: center; justify-content: center;
+        font-size: 11px; font-weight: 900; color: #1c1002;
         background: linear-gradient(145deg, #fef08a 0%, #f59e0b 55%, #b45309 100%);
-        box-shadow:
-          0 2px 6px rgba(0,0,0,0.55),
-          inset 0 1px 1px rgba(255,255,255,0.7),
-          inset 0 -2px 3px rgba(120,53,15,0.6);
+        box-shadow: 0 2px 6px rgba(0,0,0,0.55), inset 0 1px 1px rgba(255,255,255,0.7);
         transform: rotate(-4deg);
       }
       .nx-brand { flex: 1; line-height: 1.1; }
       .nx-brand b {
-        display: block;
-        font-size: 11.5px;
-        font-weight: 900;
-        letter-spacing: 0.9px;
+        display: block; font-size: 11px; font-weight: 900; letter-spacing: 0.8px;
         background: linear-gradient(180deg, #fff7d6 0%, #fbbf24 100%);
-        -webkit-background-clip: text;
-        -webkit-text-fill-color: transparent;
+        -webkit-background-clip: text; -webkit-text-fill-color: transparent;
       }
       .nx-brand small {
-        display: flex;
-        align-items: center;
-        gap: 4px;
-        font-size: 7.5px;
-        letter-spacing: 0.7px;
-        color: #94a3b8;
-        font-weight: 700;
+        display: flex; align-items: center; gap: 4px;
+        font-size: 7.2px; letter-spacing: 0.7px; color: #94a3b8; font-weight: 700;
       }
       .nx-led {
-        display: inline-block;
-        width: 5px;
-        height: 5px;
-        border-radius: 50%;
+        display: inline-block; width: 5px; height: 5px; border-radius: 50%;
         background: #64748b;
-        box-shadow: 0 0 4px rgba(100,116,139,0.5);
       }
-      .nx-led.on {
-        background: #10b981;
-        box-shadow: 0 0 8px #10b981;
-        animation: nxLed 1.4s infinite;
-      }
-      .nx-led.hold {
-        background: #f59e0b;
-        box-shadow: 0 0 8px #f59e0b;
-        animation: nxLed 1s infinite;
-      }
+      .nx-led.on { background: #10b981; box-shadow: 0 0 8px #10b981; animation: nxLed 1.4s infinite; }
+      .nx-led.hold { background: #f59e0b; box-shadow: 0 0 8px #f59e0b; animation: nxLed 1s infinite; }
 
       .nx-mode {
-        padding: 3px 7px;
-        border-radius: 99px;
-        font-size: 8.5px;
-        font-weight: 900;
-        letter-spacing: 0.5px;
-        cursor: pointer;
-        border: 1px solid rgba(255,255,255,0.22);
+        padding: 3px 7px; border-radius: 99px; font-size: 8.2px; font-weight: 900;
+        cursor: pointer; border: 1px solid rgba(255,255,255,0.22);
         box-shadow: 0 2px 0 rgba(0,0,0,0.6), inset 0 1px 0 rgba(255,255,255,0.35);
       }
-      .nx-mode.real {
-        background: linear-gradient(180deg, #f87171 0%, #dc2626 100%);
-        color: #fff;
-      }
-      .nx-mode.sim {
-        background: linear-gradient(180deg, #475569 0%, #1e293b 100%);
-        color: #e2e8f0;
-      }
-      .nx-mode:active { transform: translateY(1px); box-shadow: 0 1px 0 rgba(0,0,0,0.6); }
+      .nx-mode.real { background: linear-gradient(180deg, #f87171 0%, #dc2626 100%); color: #fff; }
+      .nx-mode.sim { background: linear-gradient(180deg, #475569 0%, #1e293b 100%); color: #e2e8f0; }
 
       .nx-minbtn {
-        width: 22px;
-        height: 22px;
-        border: 1px solid rgba(255,255,255,0.18);
-        border-radius: 7px;
-        background: linear-gradient(180deg, #334155 0%, #0f172a 100%);
-        color: #e2e8f0;
-        font-size: 13px;
-        font-weight: 900;
-        line-height: 1;
-        cursor: pointer;
+        width: 22px; height: 22px; border: 1px solid rgba(255,255,255,0.18); border-radius: 7px;
+        background: linear-gradient(180deg, #334155 0%, #0f172a 100%); color: #e2e8f0;
+        font-size: 13px; font-weight: 900; line-height: 1; cursor: pointer;
         box-shadow: 0 2px 0 #020617, inset 0 1px 0 rgba(255,255,255,0.25);
       }
-      .nx-minbtn:active { transform: translateY(1px); box-shadow: 0 1px 0 #020617; }
 
-      .nx-body { padding: 8px 9px 9px 9px; }
+      .nx-body { padding: 7px 9px 9px 9px; }
 
-      /* Recessed Meta Row */
+      /* Meta */
       .nx-meta {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        padding: 4px 8px;
-        border-radius: 8px;
+        display: flex; align-items: center; justify-content: space-between;
+        padding: 4px 8px; border-radius: 8px;
         background: linear-gradient(180deg, #060a14 0%, #0d1424 100%);
         border: 1px solid rgba(255,255,255,0.08);
         box-shadow: inset 0 2px 5px rgba(0,0,0,0.75);
-        font-size: 9.5px;
-        color: #94a3b8;
-        margin-bottom: 8px;
+        font-size: 9px; color: #94a3b8; margin-bottom: 6px;
       }
-      .nx-meta b { color: #f8fafc; font-weight: 800; letter-spacing: 0.4px; }
-      .nx-clock {
-        color: #38bdf8 !important;
-        font-variant-numeric: tabular-nums;
+      .nx-meta b { color: #f8fafc; font-weight: 800; }
+      .nx-clock { color: #38bdf8 !important; font-variant-numeric: tabular-nums; }
+
+      /* Dual Prediction Row (PRED + MATCH + RAND) */
+      .nx-dual {
+        display: grid;
+        grid-template-columns: 1fr 22px 1fr;
+        gap: 4px;
+        align-items: center;
+        margin-bottom: 6px;
+      }
+      .nx-dbox {
+        padding: 4px 6px;
+        border-radius: 8px;
+        text-align: center;
+        background: linear-gradient(180deg, #162036 0%, #0b111e 100%);
+        border: 1px solid rgba(255,255,255,0.12);
+        box-shadow: 0 2px 0 #020617, inset 0 1px 0 rgba(255,255,255,0.15);
+      }
+      .nx-dbox.rand-btn { cursor: pointer; }
+      .nx-dbox.rand-btn:active { transform: translateY(1px); }
+      .nx-dbox small {
+        display: block; font-size: 7px; font-weight: 800; letter-spacing: 0.5px; color: #94a3b8;
+      }
+      .nx-dbox b {
+        font-size: 10.5px; font-weight: 900; letter-spacing: 0.4px; color: #cbd5e1;
+      }
+      .nx-dbox b.B { color: #fbbf24; }
+      .nx-dbox b.S { color: #38bdf8; }
+      .nx-dbox b.chk { color: #fde68a; font-size: 9.5px; }
+      .nx-mid {
+        height: 22px; border-radius: 50%;
+        display: flex; align-items: center; justify-content: center;
+        font-size: 11px; font-weight: 900;
+        background: #0a101d; border: 1px solid #334155; color: #64748b;
+      }
+      .nx-mid.ok {
+        background: rgba(16,185,129,0.2); border-color: #10b981; color: #34d399;
+        box-shadow: 0 0 8px rgba(16,185,129,0.45);
+      }
+      .nx-mid.no {
+        background: rgba(245,158,11,0.2); border-color: #f59e0b; color: #fbbf24;
       }
 
-      /* 3D Recessed Signal Chamber */
+      /* Confirm 3D Chamber */
       .nx-chamber {
-        position: relative;
-        display: flex;
-        align-items: center;
-        gap: 12px;
-        padding: 10px 11px;
-        border-radius: 14px;
-        background:
-          radial-gradient(circle at 22% 50%, rgba(245,158,11,0.12) 0%, transparent 55%),
-          linear-gradient(180deg, #050811 0%, #0c1322 50%, #070b16 100%);
-        border-top: 1px solid rgba(0,0,0,0.85);
-        border-left: 1px solid rgba(0,0,0,0.7);
-        border-right: 1px solid rgba(255,255,255,0.1);
-        border-bottom: 1px solid rgba(255,255,255,0.14);
-        box-shadow:
-          inset 0 6px 14px rgba(0,0,0,0.85),
-          inset 0 -2px 6px rgba(56,189,248,0.08),
-          0 1px 0 rgba(255,255,255,0.08);
-        margin-bottom: 7px;
+        display: flex; align-items: center; gap: 11px;
+        padding: 9px 10px; border-radius: 13px;
+        background: radial-gradient(circle at 22% 50%, rgba(245,158,11,0.12) 0%, transparent 55%), linear-gradient(180deg, #050811 0%, #0c1322 50%, #070b16 100%);
+        border-top: 1px solid rgba(0,0,0,0.85); border-bottom: 1px solid rgba(255,255,255,0.14);
+        box-shadow: inset 0 6px 14px rgba(0,0,0,0.85), 0 1px 0 rgba(255,255,255,0.08);
+        margin-bottom: 6px;
       }
       .nx-chamber.small {
-        background:
-          radial-gradient(circle at 22% 50%, rgba(56,189,248,0.14) 0%, transparent 55%),
-          linear-gradient(180deg, #050811 0%, #0c1322 50%, #070b16 100%);
+        background: radial-gradient(circle at 22% 50%, rgba(56,189,248,0.14) 0%, transparent 55%), linear-gradient(180deg, #050811 0%, #0c1322 50%, #070b16 100%);
       }
       .nx-chamber.hold {
-        background:
-          radial-gradient(circle at 22% 50%, rgba(251,191,36,0.14) 0%, transparent 55%),
-          linear-gradient(180deg, #050811 0%, #14120a 50%, #070b16 100%);
+        background: radial-gradient(circle at 22% 50%, rgba(251,191,36,0.14) 0%, transparent 55%), linear-gradient(180deg, #050811 0%, #14120a 50%, #070b16 100%);
       }
-
       .nx-orb-stage {
-        position: relative;
-        width: 58px;
-        height: 62px;
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        justify-content: center;
-        flex-shrink: 0;
+        width: 52px; height: 56px; display: flex; flex-direction: column; align-items: center; justify-content: center; flex-shrink: 0;
       }
       .nx-orb {
-        position: relative;
-        width: 50px;
-        height: 50px;
-        border-radius: 50%;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        font-size: 22px;
-        font-weight: 900;
-        color: #fff;
+        position: relative; width: 46px; height: 46px; border-radius: 50%;
+        display: flex; align-items: center; justify-content: center;
+        font-size: 20px; font-weight: 900; color: #fff;
         text-shadow: 0 2px 5px rgba(0,0,0,0.65);
         animation: nxFloat 3s ease-in-out infinite;
         background: radial-gradient(circle at 32% 26%, #fef9c3 0%, #fbbf24 26%, #b45309 68%, #361803 100%);
-        box-shadow:
-          0 0 20px rgba(245,158,11,0.55),
-          inset 0 3px 6px rgba(255,255,255,0.65),
-          inset 0 -7px 10px rgba(0,0,0,0.5);
+        box-shadow: 0 0 18px rgba(245,158,11,0.52), inset 0 3px 6px rgba(255,255,255,0.65), inset 0 -7px 10px rgba(0,0,0,0.5);
         border: 1px solid rgba(255,255,255,0.35);
       }
       .nx-orb.small {
         background: radial-gradient(circle at 32% 26%, #e0f2fe 0%, #38bdf8 26%, #0284c7 68%, #042138 100%);
-        box-shadow:
-          0 0 20px rgba(56,189,248,0.58),
-          inset 0 3px 6px rgba(255,255,255,0.68),
-          inset 0 -7px 10px rgba(0,0,0,0.5);
+        box-shadow: 0 0 18px rgba(56,189,248,0.55), inset 0 3px 6px rgba(255,255,255,0.68), inset 0 -7px 10px rgba(0,0,0,0.5);
       }
       .nx-orb.wait {
         background: radial-gradient(circle at 32% 26%, #fef3c7 0%, #f59e0b 32%, #78350f 74%, #260f02 100%);
-        box-shadow:
-          0 0 18px rgba(245,158,11,0.45),
-          inset 0 3px 5px rgba(255,255,255,0.5),
-          inset 0 -7px 10px rgba(0,0,0,0.55);
+        box-shadow: 0 0 16px rgba(245,158,11,0.45), inset 0 3px 5px rgba(255,255,255,0.5), inset 0 -7px 10px rgba(0,0,0,0.55);
       }
       .nx-orb.idle {
         background: radial-gradient(circle at 32% 26%, #94a3b8 0%, #334155 45%, #0f172a 88%);
-        box-shadow:
-          0 0 12px rgba(148,163,184,0.28),
-          inset 0 3px 5px rgba(255,255,255,0.35),
-          inset 0 -6px 9px rgba(0,0,0,0.55);
+        box-shadow: 0 0 10px rgba(148,163,184,0.28), inset 0 3px 5px rgba(255,255,255,0.35), inset 0 -6px 9px rgba(0,0,0,0.55);
       }
       .nx-orb::after {
-        content: '';
-        position: absolute;
-        top: 6px;
-        left: 10px;
-        width: 16px;
-        height: 9px;
-        border-radius: 50%;
-        background: rgba(255,255,255,0.62);
-        filter: blur(1px);
-        transform: rotate(-28deg);
+        content: ''; position: absolute; top: 5px; left: 9px; width: 15px; height: 8px;
+        border-radius: 50%; background: rgba(255,255,255,0.62); filter: blur(1px); transform: rotate(-28deg);
       }
       .nx-orb-shadow {
-        width: 36px;
-        height: 6px;
-        margin-top: 4px;
-        border-radius: 50%;
+        width: 32px; height: 5px; margin-top: 3px; border-radius: 50%;
         background: radial-gradient(ellipse, rgba(245,158,11,0.55) 0%, transparent 72%);
         animation: nxPulseShadow 3s ease-in-out infinite;
       }
-      .nx-orb-shadow.small {
-        background: radial-gradient(ellipse, rgba(56,189,248,0.55) 0%, transparent 72%);
-      }
-      .nx-orb-shadow.idle {
-        background: radial-gradient(ellipse, rgba(148,163,184,0.35) 0%, transparent 72%);
-      }
+      .nx-orb-shadow.small { background: radial-gradient(ellipse, rgba(56,189,248,0.55) 0%, transparent 72%); }
+      .nx-orb-shadow.idle { background: radial-gradient(ellipse, rgba(148,163,184,0.32) 0%, transparent 72%); }
 
       .nx-sig-info { flex: 1; min-width: 0; }
       .nx-sig-tag {
-        display: inline-block;
-        padding: 2px 7px;
-        border-radius: 99px;
-        font-size: 7.5px;
-        font-weight: 800;
-        letter-spacing: 0.7px;
-        margin-bottom: 3px;
-        background: rgba(16,185,129,0.16);
-        color: #34d399;
-        border: 1px solid rgba(16,185,129,0.45);
+        display: inline-block; padding: 2px 6px; border-radius: 99px;
+        font-size: 7.2px; font-weight: 800; letter-spacing: 0.6px; margin-bottom: 2px;
+        background: rgba(16,185,129,0.18); color: #34d399; border: 1px solid rgba(16,185,129,0.5);
       }
-      .nx-sig-tag.hold {
-        background: rgba(245,158,11,0.2);
-        color: #fbbf24;
-        border-color: rgba(245,158,11,0.55);
-      }
-      .nx-sig-tag.sync {
-        background: rgba(148,163,184,0.16);
-        color: #cbd5e1;
-        border-color: rgba(148,163,184,0.35);
-      }
+      .nx-sig-tag.hold { background: rgba(245,158,11,0.2); color: #fbbf24; border-color: rgba(245,158,11,0.55); }
+      .nx-sig-tag.sync { background: rgba(148,163,184,0.16); color: #cbd5e1; border-color: rgba(148,163,184,0.35); }
       .nx-sig-word {
-        font-size: 24px;
-        font-weight: 900;
-        line-height: 1.05;
-        letter-spacing: 1px;
-        color: #fbbf24;
-        text-shadow: 0 2px 0 rgba(120,53,15,0.85), 0 0 14px rgba(245,158,11,0.45);
+        font-size: 22px; font-weight: 900; line-height: 1.05; letter-spacing: 0.8px; color: #fbbf24;
+        text-shadow: 0 2px 0 rgba(120,53,15,0.85), 0 0 12px rgba(245,158,11,0.4);
       }
-      .nx-sig-word.small {
-        color: #38bdf8;
-        text-shadow: 0 2px 0 rgba(7,89,133,0.85), 0 0 14px rgba(56,189,248,0.45);
-      }
-      .nx-sig-word.idle {
-        color: #94a3b8;
-        font-size: 18px;
-        text-shadow: none;
-      }
-      .nx-sig-sub {
-        font-size: 8.5px;
-        color: #94a3b8;
-        margin-top: 2px;
-        font-weight: 600;
-      }
+      .nx-sig-word.small { color: #38bdf8; text-shadow: 0 2px 0 rgba(7,89,133,0.85), 0 0 12px rgba(56,189,248,0.4); }
+      .nx-sig-word.idle { color: #f59e0b; font-size: 19px; text-shadow: 0 0 10px rgba(245,158,11,0.3); }
+      .nx-sig-sub { font-size: 8.2px; color: #94a3b8; margin-top: 2px; font-weight: 600; }
 
-      /* Timer 3D Recessed Progress Bar */
+      /* Progress Bar */
       .nx-bar {
-        height: 4px;
-        border-radius: 99px;
-        background: #060a14;
-        box-shadow: inset 0 1px 3px rgba(0,0,0,0.9);
-        overflow: hidden;
-        margin-bottom: 7px;
+        height: 4px; border-radius: 99px; background: #060a14;
+        box-shadow: inset 0 1px 3px rgba(0,0,0,0.9); overflow: hidden; margin-bottom: 6px;
       }
       .nx-bar i {
-        display: block;
-        height: 100%;
-        width: 0%;
-        border-radius: 99px;
+        display: block; height: 100%; width: 0%; border-radius: 99px;
         background: linear-gradient(90deg, #0ea5e9, #fbbf24);
-        box-shadow: 0 0 8px rgba(251,191,36,0.65);
-        transition: width 0.5s linear;
+        box-shadow: 0 0 8px rgba(251,191,36,0.6); transition: width 0.5s linear;
       }
 
-      /* 5-Step 3D LED Rail (1 · 2 · W · 4 · 5) */
+      /* Dynamic Level LED Rail */
       .nx-rail {
-        display: grid;
-        grid-template-columns: repeat(5, 1fr);
-        gap: 4px;
-        margin-bottom: 7px;
+        display: flex; flex-wrap: wrap; gap: 3px; margin-bottom: 6px;
       }
       .nx-node {
-        height: 19px;
-        border-radius: 6px;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        font-size: 8.5px;
-        font-weight: 900;
-        letter-spacing: 0.4px;
-        color: #64748b;
+        flex: 1 0 16%; min-width: 22px; height: 17px; border-radius: 5px;
+        display: flex; align-items: center; justify-content: center;
+        font-size: 8px; font-weight: 900; color: #64748b;
         background: linear-gradient(180deg, #162036 0%, #0b111e 100%);
         border: 1px solid rgba(255,255,255,0.08);
-        box-shadow: 0 2px 0 #020617, inset 0 1px 0 rgba(255,255,255,0.1);
+        box-shadow: 0 1.5px 0 #020617;
       }
-      .nx-node.wait-slot { color: #92400e; border-color: rgba(245,158,11,0.22); }
-      .nx-node.done {
-        color: #f87171;
-        background: linear-gradient(180deg, #3b1219 0%, #1c090d 100%);
-        border-color: rgba(239,68,68,0.45);
-      }
+      .nx-node.wait-slot { color: #92400e; border-color: rgba(245,158,11,0.25); }
+      .nx-node.done { color: #f87171; background: linear-gradient(180deg, #3b1219 0%, #1c090d 100%); border-color: rgba(239,68,68,0.45); }
       .nx-node.active {
-        color: #052e16;
-        background: linear-gradient(180deg, #6ee7b7 0%, #10b981 100%);
-        border-color: #a7f3d0;
-        box-shadow: 0 2px 0 #064e3b, 0 0 10px rgba(16,185,129,0.6), inset 0 1px 0 rgba(255,255,255,0.65);
+        color: #052e16; background: linear-gradient(180deg, #6ee7b7 0%, #10b981 100%);
+        border-color: #a7f3d0; box-shadow: 0 1.5px 0 #064e3b, 0 0 8px rgba(16,185,129,0.55);
       }
       .nx-node.active.wait-slot {
-        color: #291505;
-        background: linear-gradient(180deg, #fde68a 0%, #f59e0b 100%);
-        border-color: #fef3c7;
-        box-shadow: 0 2px 0 #78350f, 0 0 10px rgba(245,158,11,0.65), inset 0 1px 0 rgba(255,255,255,0.65);
+        color: #291505; background: linear-gradient(180deg, #fde68a 0%, #f59e0b 100%);
+        border-color: #fef3c7; box-shadow: 0 1.5px 0 #78350f, 0 0 8px rgba(245,158,11,0.6);
       }
 
-      /* 3D Raised Stat Cubes */
+      /* Stats */
       .nx-stats {
-        display: grid;
-        grid-template-columns: repeat(4, 1fr);
-        gap: 4px;
-        margin-bottom: 8px;
+        display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; margin-bottom: 7px;
       }
       .nx-cube {
-        padding: 5px 2px;
-        border-radius: 9px;
-        text-align: center;
+        padding: 4px 2px; border-radius: 8px; text-align: center;
         background: linear-gradient(180deg, #1b263d 0%, #0e1525 100%);
-        border-top: 1px solid rgba(255,255,255,0.18);
-        border-bottom: 2.5px solid #04070e;
-        box-shadow: 0 3px 6px rgba(0,0,0,0.45), inset 0 1px 0 rgba(255,255,255,0.12);
+        border-top: 1px solid rgba(255,255,255,0.18); border-bottom: 2px solid #04070e;
+        box-shadow: 0 3px 6px rgba(0,0,0,0.45);
       }
-      .nx-cube small {
-        display: block;
-        font-size: 7px;
-        letter-spacing: 0.5px;
-        color: #94a3b8;
-        font-weight: 700;
-        margin-bottom: 1px;
-      }
-      .nx-cube b {
-        font-size: 9.5px;
-        font-weight: 800;
-        color: #f8fafc;
-        white-space: nowrap;
-      }
+      .nx-cube small { display: block; font-size: 6.8px; color: #94a3b8; font-weight: 700; }
+      .nx-cube b { font-size: 9.2px; font-weight: 800; color: #f8fafc; white-space: nowrap; }
 
-      /* 3D Extruded Hardware Push Buttons */
-      .nx-btns {
-        display: flex;
-        gap: 5px;
-        margin-bottom: 7px;
-      }
+      /* Buttons */
+      .nx-btns { display: flex; gap: 4px; margin-bottom: 6px; }
       .nx-btn {
-        flex: 1.25;
-        height: 29px;
-        border-radius: 9px;
-        border: 1px solid rgba(255,255,255,0.22);
-        font-size: 9.5px;
-        font-weight: 900;
-        letter-spacing: 0.5px;
-        color: #fff;
-        cursor: pointer;
-        box-shadow: 0 3.5px 0 rgba(0,0,0,0.75), 0 5px 10px rgba(0,0,0,0.45), inset 0 1px 0 rgba(255,255,255,0.4);
-        transition: transform 0.08s, box-shadow 0.08s;
+        flex: 1.25; height: 28px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.22);
+        font-size: 9.2px; font-weight: 900; color: #fff; cursor: pointer;
+        box-shadow: 0 3px 0 rgba(0,0,0,0.72), inset 0 1px 0 rgba(255,255,255,0.38);
       }
-      .nx-btn:active {
-        transform: translateY(2px);
-        box-shadow: 0 1.5px 0 rgba(0,0,0,0.75), 0 2px 4px rgba(0,0,0,0.4);
-      }
-      .nx-btn.start {
-        background: linear-gradient(180deg, #34d399 0%, #059669 100%);
-        color: #022c22;
-        box-shadow: 0 3.5px 0 #064e3b, 0 5px 12px rgba(16,185,129,0.35), inset 0 1px 0 rgba(255,255,255,0.55);
-      }
-      .nx-btn.stop {
-        background: linear-gradient(180deg, #f87171 0%, #dc2626 100%);
-        box-shadow: 0 3.5px 0 #7f1d1d, 0 5px 12px rgba(239,68,68,0.35), inset 0 1px 0 rgba(255,255,255,0.45);
-      }
-      .nx-btn.once {
-        flex: 0.78;
-        background: linear-gradient(180deg, #0ea5e9 0%, #0369a1 100%);
-        box-shadow: 0 3.5px 0 #0c4a6e, inset 0 1px 0 rgba(255,255,255,0.45);
-      }
-      .nx-btn.icon {
-        flex: 0.42;
-        background: linear-gradient(180deg, #334155 0%, #1e293b 100%);
-        box-shadow: 0 3.5px 0 #020617, inset 0 1px 0 rgba(255,255,255,0.28);
-        font-size: 11px;
-      }
+      .nx-btn:active { transform: translateY(2px); box-shadow: 0 1px 0 rgba(0,0,0,0.72); }
+      .nx-btn.start { background: linear-gradient(180deg, #34d399 0%, #059669 100%); color: #022c22; }
+      .nx-btn.stop { background: linear-gradient(180deg, #f87171 0%, #dc2626 100%); }
+      .nx-btn.once { flex: 0.72; background: linear-gradient(180deg, #0ea5e9 0%, #0369a1 100%); }
+      .nx-btn.icon { flex: 0.36; background: linear-gradient(180deg, #334155 0%, #1e293b 100%); font-size: 11px; }
+      .nx-btn.icon.on { border-color: #fbbf24; color: #fbbf24; }
 
-      /* 3D Settings Drawer */
-      .nx-cfg {
-        display: none;
-        padding: 7px;
-        border-radius: 10px;
+      /* Drawers (Settings & Multi-Game URL Manager) */
+      .nx-drawer {
+        display: none; padding: 7px; border-radius: 10px;
         background: linear-gradient(180deg, #0b1120 0%, #070b14 100%);
         border: 1px solid rgba(245,158,11,0.38);
         box-shadow: inset 0 3px 8px rgba(0,0,0,0.8);
-        margin-bottom: 7px;
-      }
-      .nx-cfg.open { display: block; }
-      .nx-cfg-grid {
-        display: grid;
-        grid-template-columns: 1fr 1fr;
-        gap: 5px;
         margin-bottom: 6px;
       }
-      .nx-cfg label {
-        display: block;
-        font-size: 7.5px;
-        font-weight: 800;
-        color: #94a3b8;
-        letter-spacing: 0.4px;
-        margin-bottom: 2px;
-      }
-      .nx-cfg input, .nx-cfg select {
-        width: 100%;
-        padding: 4px 6px;
-        border-radius: 6px;
-        border: 1px solid #334155;
-        background: #060a14;
-        color: #f8fafc;
-        font-size: 10px;
-        font-weight: 700;
-        box-shadow: inset 0 2px 4px rgba(0,0,0,0.8);
+      .nx-drawer.open { display: block; }
+      .nx-cfg-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; margin-bottom: 6px; }
+      .nx-drawer label { display: block; font-size: 7.2px; font-weight: 800; color: #94a3b8; margin-bottom: 2px; }
+      .nx-drawer input, .nx-drawer select {
+        width: 100%; padding: 4px 6px; border-radius: 6px;
+        border: 1px solid #334155; background: #060a14; color: #f8fafc;
+        font-size: 9.8px; font-weight: 700;
       }
       .nx-plan {
-        font-size: 8px;
-        line-height: 1.4;
-        color: #a7f3d0;
-        background: rgba(16,185,129,0.1);
-        border: 1px solid rgba(16,185,129,0.28);
-        border-radius: 6px;
-        padding: 5px 6px;
-        margin-bottom: 6px;
+        font-size: 7.8px; line-height: 1.4; color: #a7f3d0;
+        background: rgba(16,185,129,0.1); border: 1px solid rgba(16,185,129,0.28);
+        border-radius: 6px; padding: 4px 6px; margin-bottom: 6px;
+        max-height: 54px; overflow-y: auto;
       }
 
-      /* 200-Period History Deck */
+      /* Game List Items */
+      .nx-glist { max-height: 105px; overflow-y: auto; margin-bottom: 6px; display: flex; flex-direction: column; gap: 4px; }
+      .nx-gitem {
+        display: flex; align-items: center; gap: 5px; padding: 4px 6px; border-radius: 7px;
+        background: #0d1526; border: 1px solid rgba(255,255,255,0.1);
+      }
+      .nx-gitem.cur { border-color: #10b981; background: rgba(16,185,129,0.12); }
+      .nx-ginfo { flex: 1; min-width: 0; line-height: 1.2; }
+      .nx-ginfo b { display: block; font-size: 9px; color: #f8fafc; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .nx-ginfo small { display: block; font-size: 7.2px; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .nx-gopen {
+        padding: 3px 6px; border-radius: 5px; border: none; font-size: 8px; font-weight: 900;
+        background: #0284c7; color: #fff; cursor: pointer;
+      }
+      .nx-gdel {
+        padding: 3px 5px; border-radius: 5px; border: none; font-size: 9px; font-weight: 900;
+        background: #7f1d1d; color: #fca5a5; cursor: pointer;
+      }
+
+      /* 200-Period History */
       .nx-hist-bar {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        padding: 4px 2px;
-        border-top: 1px solid rgba(255,255,255,0.1);
-        font-size: 8.5px;
-        color: #94a3b8;
-        font-weight: 700;
+        display: flex; align-items: center; justify-content: space-between;
+        padding: 3px 2px; border-top: 1px solid rgba(255,255,255,0.1);
+        font-size: 8.2px; color: #94a3b8; font-weight: 700;
       }
-      .nx-hist-toggle {
-        color: #fbbf24;
-        cursor: pointer;
-        font-weight: 800;
-      }
+      .nx-hist-toggle { color: #fbbf24; cursor: pointer; font-weight: 800; }
       .nx-tbl-wrap {
-        max-height: 112px;
-        overflow-y: auto;
-        border-radius: 9px;
-        background: #050811;
-        border: 1px solid rgba(255,255,255,0.09);
-        box-shadow: inset 0 3px 8px rgba(0,0,0,0.85);
-        margin-top: 3px;
+        max-height: 108px; overflow-y: auto; border-radius: 9px;
+        background: #050811; border: 1px solid rgba(255,255,255,0.09);
+        box-shadow: inset 0 3px 8px rgba(0,0,0,0.85); margin-top: 3px;
       }
-      .nx-tbl {
-        width: 100%;
-        border-collapse: collapse;
-        font-size: 8.8px;
-        text-align: center;
-      }
+      .nx-tbl { width: 100%; border-collapse: collapse; font-size: 8.2px; text-align: center; }
       .nx-tbl th {
-        position: sticky;
-        top: 0;
-        background: linear-gradient(180deg, #1e293b 0%, #0f172a 100%);
-        color: #fbbf24;
-        padding: 4px 2px;
-        font-weight: 800;
-        letter-spacing: 0.4px;
-        border-bottom: 1px solid #334155;
-        z-index: 1;
+        position: sticky; top: 0; background: linear-gradient(180deg, #1e293b 0%, #0f172a 100%);
+        color: #fbbf24; padding: 4px 1px; font-weight: 800; border-bottom: 1px solid #334155; z-index: 1;
       }
-      .nx-tbl td {
-        padding: 3.5px 2px;
-        border-bottom: 1px solid rgba(255,255,255,0.045);
-        color: #cbd5e1;
-      }
+      .nx-tbl td { padding: 3px 1px; border-bottom: 1px solid rgba(255,255,255,0.045); color: #cbd5e1; }
       .nx-w { color: #34d399 !important; font-weight: 900; }
       .nx-l { color: #f87171 !important; font-weight: 900; }
+      .nx-skip { color: #fbbf24 !important; font-weight: 800; }
       .nx-b { color: #fbbf24 !important; font-weight: 900; }
       .nx-s { color: #38bdf8 !important; font-weight: 900; }
 
-      /* 3D Toast Pill */
+      /* Toast */
       #nx-toast {
-        position: fixed;
-        bottom: 72px;
-        left: 50%;
-        transform: translateX(-50%) translateY(8px);
-        padding: 6px 14px;
-        border-radius: 99px;
+        position: fixed; bottom: 72px; left: 50%; transform: translateX(-50%) translateY(8px);
+        padding: 6px 14px; border-radius: 99px;
         background: linear-gradient(180deg, #1e293b 0%, #0b1120 100%);
         border: 1px solid rgba(245,158,11,0.7);
-        box-shadow: 0 8px 20px rgba(0,0,0,0.75), inset 0 1px 0 rgba(255,255,255,0.22);
-        color: #f8fafc;
-        font-size: 10px;
-        font-weight: 800;
-        z-index: 1000000;
-        opacity: 0;
-        pointer-events: none;
-        transition: opacity 0.22s, transform 0.22s;
+        box-shadow: 0 8px 20px rgba(0,0,0,0.75);
+        color: #f8fafc; font-size: 10px; font-weight: 800;
+        z-index: 1000000; opacity: 0; pointer-events: none; transition: opacity 0.22s, transform 0.22s;
       }
-      #nx-toast.on {
-        opacity: 1;
-        transform: translateX(-50%) translateY(0);
-      }
+      #nx-toast.on { opacity: 1; transform: translateX(-50%) translateY(0); }
     `;
     document.head.appendChild(style);
   }
@@ -1127,6 +1140,18 @@
             <b class="nx-clock" id="nx-tm">00:30</b>
           </div>
 
+          <div class="nx-dual">
+            <div class="nx-dbox">
+              <small>PRED</small>
+              <b id="nx-pred-val">—</b>
+            </div>
+            <div class="nx-mid" id="nx-match-ico">?</div>
+            <div class="nx-dbox rand-btn" id="nx-rand-box" title="Tap to scan Random">
+              <small>RAND ↻</small>
+              <b id="nx-rand-val">—</b>
+            </div>
+          </div>
+
           <div class="nx-chamber" id="nx-chamber">
             <div class="nx-orb-stage">
               <div class="nx-orb idle" id="nx-orb">–</div>
@@ -1135,37 +1160,48 @@
             <div class="nx-sig-info">
               <span class="nx-sig-tag sync" id="nx-tag">SYNCING</span>
               <div class="nx-sig-word idle" id="nx-word">WAIT</div>
-              <div class="nx-sig-sub" id="nx-sigsub">Preparing signal...</div>
+              <div class="nx-sig-sub" id="nx-sigsub">Checking match...</div>
             </div>
           </div>
 
           <div class="nx-bar"><i id="nx-progbar"></i></div>
-
-          <div class="nx-rail" id="nx-rail">
-            <div class="nx-node" data-step="0">1</div>
-            <div class="nx-node" data-step="1">2</div>
-            <div class="nx-node wait-slot" data-step="2">W</div>
-            <div class="nx-node" data-step="3">4</div>
-            <div class="nx-node" data-step="4">5</div>
-          </div>
+          <div class="nx-rail" id="nx-rail"></div>
 
           <div class="nx-stats">
             <div class="nx-cube"><small>BAL</small><b id="nx-bal">₹0</b></div>
             <div class="nx-cube"><small>BET</small><b id="nx-bet">₹0</b></div>
             <div class="nx-cube"><small>P/L</small><b id="nx-pnl">+₹0</b></div>
-            <div class="nx-cube"><small>STEP</small><b id="nx-step">1/5</b></div>
+            <div class="nx-cube"><small>LVL</small><b id="nx-step">1/${cfg.levels}</b></div>
           </div>
 
           <div class="nx-btns">
             <button class="nx-btn start" id="nx-start">▶ START</button>
             <button class="nx-btn once" id="nx-once">ONCE</button>
-            <button class="nx-btn icon" id="nx-cfgbtn">⚙</button>
-            <button class="nx-btn icon" id="nx-histbtn">📋</button>
+            <button class="nx-btn icon" id="nx-gamesbtn" title="Games / URLs">🌐</button>
+            <button class="nx-btn icon" id="nx-cfgbtn" title="Settings">⚙</button>
+            <button class="nx-btn icon" id="nx-histbtn" title="History">📋</button>
           </div>
 
-          <div class="nx-cfg" id="nx-cfg">
+          <div class="nx-drawer" id="nx-games-drawer">
+            <div class="nx-glist" id="nx-glist"></div>
+            <div style="margin-bottom:4px;">
+              <label>GAME NAME</label>
+              <input type="text" id="nx-gname" placeholder="e.g. WinGo 1Min">
+            </div>
+            <div style="margin-bottom:5px;">
+              <label>GAME URL</label>
+              <input type="url" id="nx-gurl" placeholder="https://...">
+            </div>
+            <div style="display:flex;gap:4px;">
+              <button class="nx-btn start" id="nx-gadd" style="height:24px;">+ ADD</button>
+              <button class="nx-btn once" id="nx-gcur" style="height:24px;flex:1;">+ CURRENT</button>
+            </div>
+          </div>
+
+          <div class="nx-drawer" id="nx-cfg">
             <div class="nx-cfg-grid">
-              <div><label>PLAY AMT (%)</label><input type="number" id="nx-in-pct" min="5" max="100" value="${cfg.playPct}"></div>
+              <div><label>PLAY AMT (%)</label><input type="number" id="nx-in-pct" min="1" max="100" value="${cfg.playPct}"></div>
+              <div><label>BET LEVELS (ANY)</label><input type="number" id="nx-in-lvl" min="1" max="50" value="${cfg.levels}"></div>
               <div>
                 <label>MULTIPLIER</label>
                 <select id="nx-in-mult">
@@ -1175,10 +1211,24 @@
               </div>
               <div><label>TARGET ₹</label><input type="number" id="nx-in-target" min="10" value="${cfg.targetProfit}"></div>
               <div>
-                <label>ROUND</label>
+                <label>STEP 3 HOLD</label>
+                <select id="nx-in-hold3">
+                  <option value="true" ${cfg.holdStep3 ? 'selected' : ''}>ON</option>
+                  <option value="false" ${!cfg.holdStep3 ? 'selected' : ''}>OFF</option>
+                </select>
+              </div>
+              <div>
+                <label>RANDOM SCAN</label>
+                <select id="nx-in-rscan">
+                  <option value="true" ${cfg.randAutoScan ? 'selected' : ''}>AUTO</option>
+                  <option value="false" ${!cfg.randAutoScan ? 'selected' : ''}>MANUAL</option>
+                </select>
+              </div>
+              <div style="grid-column:span 2;">
+                <label>ROUND LENGTH</label>
                 <select id="nx-in-round">
-                  <option value="30" ${cfg.roundSec === 30 ? 'selected' : ''}>30s</option>
-                  <option value="60" ${cfg.roundSec === 60 ? 'selected' : ''}>60s</option>
+                  <option value="30" ${cfg.roundSec === 30 ? 'selected' : ''}>30 SEC</option>
+                  <option value="60" ${cfg.roundSec === 60 ? 'selected' : ''}>60 SEC</option>
                 </select>
               </div>
             </div>
@@ -1198,10 +1248,10 @@
           <div class="nx-tbl-wrap" id="nx-twrap" style="display:${uiState.showHist ? 'block' : 'none'}">
             <table class="nx-tbl">
               <thead>
-                <tr><th>PER</th><th>SIG</th><th>RES</th><th>BET</th><th>ST</th></tr>
+                <tr><th>PER</th><th>P/R</th><th>CFM</th><th>RES</th><th>BET</th><th>ST</th></tr>
               </thead>
               <tbody id="nx-tbody">
-                <tr><td colspan="5" style="color:#64748b;padding:12px;">Waiting for round...</td></tr>
+                <tr><td colspan="6" style="color:#64748b;padding:12px;">Waiting for round...</td></tr>
               </tbody>
             </table>
           </div>
@@ -1219,18 +1269,46 @@
     resetCyclePool();
     bindEvents();
     makeDraggable();
+    renderGames();
     updatePlanPreview();
     renderUI();
+  }
+
+  function renderGames() {
+    const listEl = document.getElementById('nx-glist');
+    if (!listEl) return;
+    if (!games.length) {
+      listEl.innerHTML = `<div style="font-size:8px;color:#64748b;text-align:center;padding:6px;">No saved games yet</div>`;
+      return;
+    }
+    const curHref = window.location.href;
+    listEl.innerHTML = games.map((g, idx) => {
+      const isCur = curHref === g.url || curHref.startsWith(g.url);
+      return `
+        <div class="nx-gitem${isCur ? ' cur' : ''}">
+          <div class="nx-ginfo">
+            <b>${escapeHtml(g.name)}</b>
+            <small>${escapeHtml(shortUrl(g.url))}</small>
+          </div>
+          <button class="nx-gopen" data-gopen="${idx}">${isCur ? 'LIVE' : 'OPEN'}</button>
+          <button class="nx-gdel" data-gdel="${idx}">×</button>
+        </div>
+      `;
+    }).join('');
   }
 
   function updatePlanPreview() {
     const el = document.getElementById('nx-plan');
     if (!el) return;
     const pct = Math.min(100, Math.max(1, Number(document.getElementById('nx-in-pct')?.value) || cfg.playPct));
-    const mult = Number(document.getElementById('nx-in-mult')?.value) || cfg.mult;
+    const lvls = Math.min(50, Math.max(1, Math.floor(Number(document.getElementById('nx-in-lvl')?.value) || cfg.levels)));
+    const mult = Number(document.getElementById('nx-in-mult')?.value) === 3 ? 3 : 2;
+    const hold3 = (document.getElementById('nx-in-hold3')?.value || String(cfg.holdStep3)) === 'true';
+
     const pool = Math.round((state.balance * pct) / 100);
-    const p = getFourBetPlan(pool, mult);
-    el.innerHTML = `Pool (${pct}%): <b>₹${fmt(pool)}</b><br>S1:₹${p[0]} · S2:₹${p[1]} · <b>W</b> · S4:₹${p[2]} · S5:₹${p[3]}`;
+    const sched = buildLevelSchedule(pool, lvls, mult, hold3);
+    const line = sched.map(s => (s.isHold ? '<b>W</b>' : `L${s.label}:₹${s.stake}`)).join(' · ');
+    el.innerHTML = `Pool (${pct}%): <b>₹${fmt(pool)}</b> (${lvls} Lvls)<br>${line}`;
   }
 
   function bindEvents() {
@@ -1254,39 +1332,120 @@
       renderUI();
     });
 
+    document.getElementById('nx-rand-box').addEventListener('click', () => {
+      if (!state.lastTargetPer) return showToast('Waiting for game...');
+      triggerRandomCheck(state.lastTargetPer, true);
+    });
+
     document.getElementById('nx-start').addEventListener('click', () => {
       state.running ? stopBot('Auto Bot Stopped') : startBot();
     });
 
     document.getElementById('nx-once').addEventListener('click', () => {
-      if (!state.lastPred || !state.lastPred.ready) return showToast('Syncing data...');
-      if (state.pendingBet && state.pendingBet.period === state.lastPred.period) {
+      if (!state.lastTargetPer) return showToast('Syncing data...');
+      if (state.pendingBet && state.pendingBet.period === state.lastTargetPer) {
         return showToast('Already placed');
       }
-      placeBet(state.lastPred.period, state.lastPred.pick, true);
+      if (state.randStatus !== 'done' || state.randPeriod !== state.lastTargetPer) {
+        showToast('Checking Random first...');
+        triggerRandomCheck(state.lastTargetPer, true);
+        return;
+      }
+      if (!state.confirmPick) {
+        return showToast('Mismatch — WAIT (no bet)');
+      }
+      placeBet(state.lastTargetPer, state.confirmPick, true);
+    });
+
+    document.getElementById('nx-gamesbtn').addEventListener('click', () => {
+      showGames = !showGames;
+      if (showGames) showSettings = false;
+      document.getElementById('nx-games-drawer').classList.toggle('open', showGames);
+      document.getElementById('nx-cfg').classList.remove('open');
+      document.getElementById('nx-gamesbtn').classList.toggle('on', showGames);
+      document.getElementById('nx-cfgbtn').classList.remove('on');
+      if (showGames) renderGames();
     });
 
     document.getElementById('nx-cfgbtn').addEventListener('click', () => {
       showSettings = !showSettings;
+      if (showSettings) showGames = false;
       document.getElementById('nx-cfg').classList.toggle('open', showSettings);
+      document.getElementById('nx-games-drawer').classList.remove('open');
+      document.getElementById('nx-cfgbtn').classList.toggle('on', showSettings);
+      document.getElementById('nx-gamesbtn').classList.remove('on');
       if (showSettings) updatePlanPreview();
     });
 
-    ['nx-in-pct', 'nx-in-mult'].forEach(id => {
+    document.getElementById('nx-glist').addEventListener('click', e => {
+      const openBtn = e.target.closest('[data-gopen]');
+      if (openBtn) {
+        const idx = Number(openBtn.dataset.gopen);
+        const g = games[idx];
+        if (g && g.url) {
+          showToast(`Opening ${g.name}...`);
+          window.location.href = g.url;
+        }
+        return;
+      }
+      const delBtn = e.target.closest('[data-gdel]');
+      if (delBtn) {
+        const idx = Number(delBtn.dataset.gdel);
+        games.splice(idx, 1);
+        lsSet(LS_GAMES, games);
+        renderGames();
+        showToast('Game removed');
+      }
+    });
+
+    document.getElementById('nx-gadd').addEventListener('click', () => {
+      const nameInp = document.getElementById('nx-gname');
+      const urlInp = document.getElementById('nx-gurl');
+      const url = normalizeUrl(urlInp.value);
+      if (!url) return showToast('Enter valid URL');
+      const name = (nameInp.value || '').trim() || `Game ${games.length + 1}`;
+      games.push({ name, url });
+      lsSet(LS_GAMES, games);
+      nameInp.value = '';
+      urlInp.value = '';
+      renderGames();
+      showToast(`Added: ${name}`);
+    });
+
+    document.getElementById('nx-gcur').addEventListener('click', () => {
+      const url = window.location.href;
+      if (games.some(g => g.url === url)) return showToast('Already saved');
+      const nameInp = document.getElementById('nx-gname');
+      const name = (nameInp.value || '').trim() || `Game ${games.length + 1}`;
+      games.push({ name, url });
+      lsSet(LS_GAMES, games);
+      nameInp.value = '';
+      renderGames();
+      showToast(`Saved: ${name}`);
+    });
+
+    ['nx-in-pct', 'nx-in-lvl', 'nx-in-mult', 'nx-in-hold3'].forEach(id => {
       const inp = document.getElementById(id);
-      if (inp) inp.addEventListener('input', updatePlanPreview);
+      if (inp) {
+        inp.addEventListener('input', updatePlanPreview);
+        inp.addEventListener('change', updatePlanPreview);
+      }
     });
 
     document.getElementById('nx-save').addEventListener('click', () => {
-      cfg.playPct = Math.min(100, Math.max(5, Number(document.getElementById('nx-in-pct').value) || 50));
+      cfg.playPct = Math.min(100, Math.max(1, Number(document.getElementById('nx-in-pct').value) || 50));
+      cfg.levels = Math.min(50, Math.max(1, Math.floor(Number(document.getElementById('nx-in-lvl').value) || 5)));
       cfg.mult = Number(document.getElementById('nx-in-mult').value) === 3 ? 3 : 2;
       cfg.targetProfit = Math.max(10, Number(document.getElementById('nx-in-target').value) || 500);
+      cfg.holdStep3 = document.getElementById('nx-in-hold3').value === 'true';
+      cfg.randAutoScan = document.getElementById('nx-in-rscan').value === 'true';
       cfg.roundSec = Number(document.getElementById('nx-in-round').value) === 60 ? 60 : 30;
       lsSet(LS_CFG, cfg);
       resetCyclePool();
       showSettings = false;
       document.getElementById('nx-cfg').classList.remove('open');
-      showToast('Settings saved');
+      document.getElementById('nx-cfgbtn').classList.remove('on');
+      showToast(`Saved (${cfg.levels} Levels)`);
       renderUI();
     });
 
@@ -1321,14 +1480,10 @@
 
     const down = (e, isOrb) => {
       if (e.target.closest('button, .nx-mode')) return;
-      active = true;
-      moved = false;
-      fromOrb = isOrb;
-      sx = e.clientX;
-      sy = e.clientY;
+      active = true; moved = false; fromOrb = isOrb;
+      sx = e.clientX; sy = e.clientY;
       const r = root.getBoundingClientRect();
-      ox = r.left;
-      oy = r.top;
+      ox = r.left; oy = r.top;
       try { e.currentTarget.setPointerCapture(e.pointerId); } catch (_) {}
     };
 
@@ -1337,8 +1492,7 @@
 
     window.addEventListener('pointermove', e => {
       if (!active) return;
-      const dx = e.clientX - sx;
-      const dy = e.clientY - sy;
+      const dx = e.clientX - sx, dy = e.clientY - sy;
       if (Math.abs(dx) + Math.abs(dy) > 5) moved = true;
       if (!moved) return;
       const x = Math.min(Math.max(0, ox + dx), window.innerWidth - root.offsetWidth);
@@ -1371,12 +1525,16 @@
     modeEl.textContent = cfg.realMode ? 'REAL' : 'SIM';
     modeEl.className = 'nx-mode ' + (cfg.realMode ? 'real' : 'sim');
 
-    const isHold = state.step === 2;
+    const isHoldSlot = isHoldIndex(state.step);
+    const hasMatch = !!state.confirmPick;
+    const isMismatch = state.predReady && state.randStatus === 'done' && !hasMatch;
+
+    // LED Header Status
     const ledEl = document.getElementById('nx-led');
     const subStat = document.getElementById('nx-substat');
-    if (state.running && isHold) {
+    if (state.running && (isHoldSlot || isMismatch)) {
       ledEl.className = 'nx-led hold';
-      subStat.textContent = 'HOLD PHASE';
+      subStat.textContent = isMismatch ? 'WAIT MATCH' : 'HOLD LEVEL';
     } else if (state.running) {
       ledEl.className = 'nx-led on';
       subStat.textContent = 'ACTIVE';
@@ -1385,7 +1543,44 @@
       subStat.textContent = 'STANDBY';
     }
 
-    // Signal Chamber & 3D Orb
+    // Dual Prediction Strip
+    const predEl = document.getElementById('nx-pred-val');
+    if (state.predReady && state.predPick) {
+      predEl.textContent = state.predPick === 'B' ? 'BIG' : 'SMALL';
+      predEl.className = state.predPick;
+    } else {
+      predEl.textContent = '—';
+      predEl.className = '';
+    }
+
+    const randEl = document.getElementById('nx-rand-val');
+    if (state.randStatus === 'checking') {
+      randEl.textContent = 'SCAN...';
+      randEl.className = 'chk';
+    } else if (state.randStatus === 'done' && state.randPick) {
+      randEl.textContent = `${state.randPick === 'B' ? 'BIG' : 'SMALL'} (${state.randNum})`;
+      randEl.className = state.randPick;
+    } else if (state.randStatus === 'error') {
+      randEl.textContent = 'RETRY';
+      randEl.className = 'chk';
+    } else {
+      randEl.textContent = cfg.randAutoScan ? 'WAIT' : 'TAP';
+      randEl.className = '';
+    }
+
+    const midEl = document.getElementById('nx-match-ico');
+    if (hasMatch) {
+      midEl.textContent = '✓';
+      midEl.className = 'nx-mid ok';
+    } else if (isMismatch) {
+      midEl.textContent = '≠';
+      midEl.className = 'nx-mid no';
+    } else {
+      midEl.textContent = '…';
+      midEl.className = 'nx-mid';
+    }
+
+    // Main 3D Chamber & Orb (Confirm Prediction ONLY!)
     const chamber = document.getElementById('nx-chamber');
     const orb = document.getElementById('nx-orb');
     const orbSh = document.getElementById('nx-orb-sh');
@@ -1394,61 +1589,60 @@
     const word = document.getElementById('nx-word');
     const sub = document.getElementById('nx-sigsub');
 
-    if (!state.ready || !state.currentPick) {
-      chamber.className = 'nx-chamber';
-      orb.className = 'nx-orb idle';
-      orb.textContent = '–';
-      orbSh.className = 'nx-orb-shadow idle';
-      miniOrb.className = 'nx-mini-orb idle';
-      miniOrb.textContent = '–';
-      tag.className = 'nx-sig-tag sync';
-      tag.textContent = 'SYNCING';
-      word.className = 'nx-sig-word idle';
-      word.textContent = 'WAIT';
-      sub.textContent = 'Preparing live feed...';
-    } else {
-      const isBig = state.currentPick === 'B';
-      if (isHold && state.running) {
+    if (hasMatch) {
+      const isBig = state.confirmPick === 'B';
+      if (isHoldSlot && state.running) {
         chamber.className = 'nx-chamber hold';
-        orb.className = 'nx-orb wait';
-        orb.textContent = 'W';
+        orb.className = 'nx-orb wait'; orb.textContent = 'W';
         orbSh.className = 'nx-orb-shadow';
-        miniOrb.className = 'nx-mini-orb wait';
-        miniOrb.textContent = 'W';
-        tag.className = 'nx-sig-tag hold';
-        tag.textContent = 'STEP 3 · HOLD';
-        word.className = 'nx-sig-word ' + (isBig ? '' : 'small');
-        word.textContent = isBig ? 'BIG' : 'SMALL';
-        sub.textContent = 'Observing round (no bet)';
+        miniOrb.className = 'nx-mini-orb wait'; miniOrb.textContent = 'W';
+        tag.className = 'nx-sig-tag hold'; tag.textContent = 'MATCH · HOLD';
+        word.className = 'nx-sig-word ' + (isBig ? '' : 'small'); word.textContent = isBig ? 'BIG' : 'SMALL';
+        sub.textContent = 'Level hold round (no bet)';
       } else {
         chamber.className = 'nx-chamber ' + (isBig ? '' : 'small');
-        orb.className = 'nx-orb ' + (isBig ? '' : 'small');
-        orb.textContent = isBig ? 'B' : 'S';
+        orb.className = 'nx-orb ' + (isBig ? '' : 'small'); orb.textContent = isBig ? 'B' : 'S';
         orbSh.className = 'nx-orb-shadow ' + (isBig ? '' : 'small');
-        miniOrb.className = 'nx-mini-orb ' + (isBig ? '' : 'small');
-        miniOrb.textContent = isBig ? 'B' : 'S';
-        tag.className = 'nx-sig-tag';
-        tag.textContent = isHold ? 'HOLD NEXT' : 'SIGNAL READY';
-        word.className = 'nx-sig-word ' + (isBig ? '' : 'small');
-        word.textContent = isBig ? 'BIG' : 'SMALL';
+        miniOrb.className = 'nx-mini-orb ' + (isBig ? '' : 'small'); miniOrb.textContent = isBig ? 'B' : 'S';
+        tag.className = 'nx-sig-tag'; tag.textContent = 'MATCH · BET';
+        word.className = 'nx-sig-word ' + (isBig ? '' : 'small'); word.textContent = isBig ? 'BIG' : 'SMALL';
         sub.textContent = state.pendingBet
           ? `Placed ₹${fmt(state.pendingBet.stake)}`
-          : `Next step: ${isHold ? 'HOLD' : '₹' + fmt(currentStake())}`;
+          : `Confirm bet: ₹${fmt(currentStake())}`;
       }
+    } else if (isMismatch) {
+      chamber.className = 'nx-chamber hold';
+      orb.className = 'nx-orb wait'; orb.textContent = 'W';
+      orbSh.className = 'nx-orb-shadow';
+      miniOrb.className = 'nx-mini-orb wait'; miniOrb.textContent = 'W';
+      tag.className = 'nx-sig-tag hold'; tag.textContent = 'MISMATCH · WAIT';
+      word.className = 'nx-sig-word idle'; word.textContent = 'WAIT';
+      sub.textContent = 'No match — do not bet';
+    } else {
+      chamber.className = 'nx-chamber';
+      orb.className = 'nx-orb idle'; orb.textContent = '–';
+      orbSh.className = 'nx-orb-shadow idle';
+      miniOrb.className = 'nx-mini-orb idle'; miniOrb.textContent = '–';
+      tag.className = 'nx-sig-tag sync'; tag.textContent = state.randStatus === 'checking' ? 'SCANNING' : 'CHECKING';
+      word.className = 'nx-sig-word idle'; word.textContent = 'WAIT';
+      sub.textContent = cfg.randAutoScan ? 'Waiting for Random match...' : 'Tap RAND to check match';
     }
 
-    // 5-Step LED Rail
-    const nodes = root.querySelectorAll('#nx-rail .nx-node');
-    nodes.forEach(n => {
-      const s = Number(n.dataset.step);
-      n.classList.toggle('done', s < state.step);
-      n.classList.toggle('active', s === state.step);
-    });
+    // Dynamic Level LED Rail
+    const railEl = document.getElementById('nx-rail');
+    const sched = buildLevelSchedule(state.sessionPool, cfg.levels, cfg.mult, cfg.holdStep3);
+    railEl.innerHTML = sched.map(slot => {
+      const cls = ['nx-node'];
+      if (slot.isHold) cls.push('wait-slot');
+      if (slot.step < state.step) cls.push('done');
+      if (slot.step === state.step) cls.push('active');
+      return `<div class="${cls.join(' ')}" title="₹${slot.stake}">${slot.label}</div>`;
+    }).join('');
 
     // Stats
     document.getElementById('nx-pool').textContent = '₹' + fmt(state.sessionPool);
     document.getElementById('nx-bal').textContent = '₹' + fmt(state.balance);
-    document.getElementById('nx-bet').textContent = isHold
+    document.getElementById('nx-bet').textContent = (isHoldSlot || isMismatch)
       ? 'WAIT'
       : '₹' + fmt(state.pendingBet ? state.pendingBet.stake : currentStake());
 
@@ -1456,7 +1650,7 @@
     pnlEl.textContent = (state.pnl >= 0 ? '+₹' : '−₹') + fmt(Math.abs(state.pnl));
     pnlEl.style.color = state.pnl > 0 ? '#34d399' : state.pnl < 0 ? '#f87171' : '#f8fafc';
 
-    document.getElementById('nx-step').textContent = isHold ? 'WAIT' : `${state.step + 1}/5`;
+    document.getElementById('nx-step').textContent = isHoldSlot ? 'HOLD' : `${state.step + 1}/${cfg.levels}`;
 
     const startBtn = document.getElementById('nx-start');
     startBtn.textContent = state.running ? '■ STOP' : '▶ START';
@@ -1470,17 +1664,26 @@
 
     const tbody = document.getElementById('nx-tbody');
     if (state.historyLog.length > 0) {
-      tbody.innerHTML = state.historyLog.map(r => `
-        <tr>
-          <td>#${shortP(r.period)}</td>
-          <td class="${r.pick === 'B' ? 'nx-b' : 'nx-s'}">${r.pick}</td>
-          <td>${r.resNum}(${r.resSize})</td>
-          <td>${r.isBet ? '₹' + fmt(r.stake) : (r.isWait ? 'HOLD' : '—')}</td>
-          <td class="${r.won ? 'nx-w' : 'nx-l'}">${r.won ? 'WIN' : 'LOSS'}</td>
-        </tr>
-      `).join('');
+      tbody.innerHTML = state.historyLog.map(r => {
+        const pr = `${r.predPick || '–'}/${r.randPick || '–'}`;
+        const cfm = r.confirmPick
+          ? `<span class="${r.confirmPick === 'B' ? 'nx-b' : 'nx-s'}">${r.confirmPick}</span>`
+          : `<span class="nx-skip">W</span>`;
+        const stCls = r.status === 'WIN' ? 'nx-w' : (r.status === 'LOSS' ? 'nx-l' : 'nx-skip');
+        const betStr = r.isBet ? '₹' + fmt(r.stake) : (r.isHold ? 'HOLD' : '—');
+        return `
+          <tr>
+            <td>#${shortP(r.period)}</td>
+            <td>${pr}</td>
+            <td>${cfm}</td>
+            <td>${r.resNum}(${r.resSize})</td>
+            <td>${betStr}</td>
+            <td class="${stCls}">${r.status}</td>
+          </tr>
+        `;
+      }).join('');
     } else {
-      tbody.innerHTML = `<tr><td colspan="5" style="color:#64748b;padding:12px;">Waiting for round...</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="6" style="color:#64748b;padding:12px;">Waiting for round...</td></tr>`;
     }
   }
 
@@ -1502,8 +1705,10 @@
     const newest = allFound[0];
     const targetPer = nextPeriod(newest.period);
     const secLeft = scrapeTimerSec();
+    const elapsed = cfg.roundSec - secLeft;
+    state.lastTargetPer = targetPer;
 
-    // 1. Settle Active Bet (Steps 1, 2, 4, 5)
+    // 1. Settle Active Bet
     let settled = false;
     if (state.pendingBet && gtePeriod(newest.period, state.pendingBet.period)) {
       const matched = allFound.find(x => x.period === state.pendingBet.period);
@@ -1520,79 +1725,92 @@
         } else {
           state.pnl = +(state.pnl - b.stake).toFixed(2);
           state.losses++;
-          if (state.step === 0) {
-            state.step = 1;
-          } else if (state.step === 1) {
-            state.step = 2; // Step 3 WAIT
-            showToast('Step 3: Hold');
-          } else if (state.step === 3) {
-            state.step = 4; // Step 5 Bet #4
-          } else if (state.step === 4) {
+          if (state.step + 1 >= cfg.levels) {
             resetCyclePool();
-            stopBot('Cycle ended — Stopped');
+            stopBot(`All ${cfg.levels} levels ended — Stopped`);
+          } else {
+            state.step += 1;
+            if (isHoldIndex(state.step)) showToast('Step 3: Hold round');
           }
         }
         pushHistory({
           period: matched.period,
-          pick: b.pick,
+          predPick: b.predPick,
+          randPick: b.randPick,
+          confirmPick: b.pick,
           resNum: matched.num,
           resSize: matched.size,
           stake: b.stake,
-          won,
           isBet: true,
-          isWait: false,
+          isHold: false,
+          status: won ? 'WIN' : 'LOSS',
         });
         settled = true;
       }
       state.pendingBet = null;
-      state.lastPred = null;
+      state.lastEval = null;
     }
 
-    // 2. Settle Passive Prediction / Step 3 Hold Round
-    if (!settled && state.lastPred && state.lastPred.ready && gtePeriod(newest.period, state.lastPred.period)) {
-      const matched = allFound.find(x => x.period === state.lastPred.period);
+    // 2. Settle Passive Evaluation / Hold / Mismatch Skip
+    if (!settled && state.lastEval && gtePeriod(newest.period, state.lastEval.period)) {
+      const matched = allFound.find(x => x.period === state.lastEval.period);
       if (matched) {
-        const p = state.lastPred;
-        const won = p.pick === matched.size;
-        if (won) state.wins++;
-        else state.losses++;
+        const ev = state.lastEval;
+        let status = 'SKIP';
 
-        if (state.running && p.isWaitStep) {
-          if (won) {
-            resetCyclePool();
-            showToast('Hold passed · Reset');
-          } else {
-            state.step = 3; // Move to Step 4 (Bet #3)
-            showToast('Hold missed · Step 4');
+        if (ev.confirmPick) {
+          const won = ev.confirmPick === matched.size;
+          status = won ? 'WIN' : 'LOSS';
+          if (won) state.wins++;
+          else state.losses++;
+
+          if (state.running && ev.isWaitStep) {
+            if (won) {
+              resetCyclePool();
+              showToast('Hold passed · Reset');
+            } else {
+              state.step = Math.min(cfg.levels - 1, state.step + 1);
+              showToast(`Hold missed · Step ${state.step + 1}`);
+            }
           }
         }
 
         pushHistory({
           period: matched.period,
-          pick: p.pick,
+          predPick: ev.predPick,
+          randPick: ev.randPick,
+          confirmPick: ev.confirmPick,
           resNum: matched.num,
           resSize: matched.size,
           stake: 0,
-          won,
           isBet: false,
-          isWait: !!p.isWaitStep,
+          isHold: !!(ev.isWaitStep && ev.confirmPick),
+          status,
         });
       }
-      state.lastPred = null;
+      state.lastEval = null;
     }
 
-    // 3. Compute Next Signal on New Period
+    // 3. New Period Setup
     const isNew = !state.lastAnalyzedPeriod || gtPeriod(newest.period, state.lastAnalyzedPeriod);
     if (isNew) {
       state.lastAnalyzedPeriod = newest.period;
-      const sig = computeSignal(allFound, targetPer);
-      state.ready = sig.ready;
-      state.currentPick = sig.pick;
-      state.lastPred = {
+      const sig = computePredictorSignal(allFound, targetPer);
+      state.predReady = sig.ready;
+      state.predPick = sig.pick;
+      state.randPeriod = null;
+      state.randStatus = 'idle';
+      state.randNum = null;
+      state.randPick = null;
+      state.confirmPick = null;
+
+      state.lastEval = {
         period: targetPer,
-        pick: sig.pick,
-        ready: sig.ready,
-        isWaitStep: state.running && state.step === 2,
+        predPick: state.predPick,
+        randPick: null,
+        randNum: null,
+        confirmPick: null,
+        isWaitStep: state.running && isHoldIndex(state.step),
       };
 
       if (state.running && state.pnl >= cfg.targetProfit) {
@@ -1600,22 +1818,36 @@
       }
     }
 
-    // 4. Auto-Bet Trigger (10s elapsed, >5s remaining, not in WAIT step)
-    const elapsed = cfg.roundSec - secLeft;
+    // 4. Auto-Click Random Button once per period (before betting window)
     if (
-      state.running &&
-      state.step !== 2 &&
-      state.lastPred &&
-      state.lastPred.ready &&
-      !state.pendingBet &&
-      !state.isPlacing &&
-      elapsed >= MIN_ELAPSED_SEC &&
-      secLeft > CUTOFF_SEC + 1
+      cfg.randAutoScan &&
+      state.predReady &&
+      state.randPeriod !== targetPer &&
+      !state.uiBusy &&
+      !showSettings &&
+      !showGames &&
+      elapsed >= RAND_START_ELAPSED &&
+      secLeft > RAND_MIN_SEC_LEFT
     ) {
-      placeBet(targetPer, state.lastPred.pick, false);
+      triggerRandomCheck(targetPer, false);
     }
 
-    // 5. Clock & Progress Bar
+    // 5. Auto-Bet ONLY when Predictor AND Random MATCH
+    if (
+      state.running &&
+      state.confirmPick &&
+      !isHoldIndex(state.step) &&
+      !state.pendingBet &&
+      !state.uiBusy &&
+      state.randPeriod === targetPer &&
+      state.randStatus === 'done' &&
+      elapsed >= BET_MIN_ELAPSED &&
+      secLeft > CUTOFF_SEC + 1
+    ) {
+      placeBet(targetPer, state.confirmPick, false);
+    }
+
+    // 6. Clock & Progress
     const perEl = document.getElementById('nx-per');
     const tmEl = document.getElementById('nx-tm');
     const barEl = document.getElementById('nx-progbar');
@@ -1648,8 +1880,10 @@
     start: () => startBot(),
     stop: () => stopBot('Auto Bot Stopped'),
     betOnce: () => {
-      if (state.lastPred && state.lastPred.ready && (!state.pendingBet || state.pendingBet.period !== state.lastPred.period)) {
-        placeBet(state.lastPred.period, state.lastPred.pick, true);
+      if (state.confirmPick && state.lastTargetPer && (!state.pendingBet || state.pendingBet.period !== state.lastTargetPer)) {
+        placeBet(state.lastTargetPer, state.confirmPick, true);
+      } else {
+        showToast('No confirmed match yet');
       }
     },
     setSource: () => {},
