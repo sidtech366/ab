@@ -1,5 +1,5 @@
 /*
- * APEX 3D AI – Triple-Check Engine + 2-Round Continuation Plan + Multi-Game URL Console
+ * APEX 3D AI – Dual-Anchor Auto-Sync + Trend Confirmation + 2-Round Plan & Multi-Game Console
  * Public API: window.ASOverlay.{togglePanel, start, stop, betOnce, setSource, _remount}
  */
 (function () {
@@ -13,7 +13,7 @@
   /* ============================ Config & Storage ============================ */
   const MAX_HISTORY = 200;
   const PAYOUT = 0.96;
-  const RAND_START_ELAPSED = 2;     // Click Random 2s into round
+  const RAND_START_ELAPSED = 2;     // Click Random 2s into round when RAND FILTER is ON
   const RAND_BUBBLE_MS = 5000;      // Wait full 5s for Random bubbling before reading
   const RAND_POLL_TRIES = 18;       // Extra ~3.6s poll window after 5s if popup lags
   const RAND_MIN_SEC_LEFT = 13;     // Auto-scan needs >=13s left
@@ -21,24 +21,25 @@
   const BET_MIN_ELAPSED = 10;       // Earliest auto-bet trigger (10s elapsed)
   const CUTOFF_SEC = 5;             // Never click confirm at <=5s
 
-  const LS_CFG = 'as_3d_cfg_v3';
+  const LS_CFG = 'as_3d_cfg_v4';
   const LS_POS = 'as_3d_pos_v1';
   const LS_UI = 'as_3d_ui_v2';
-  const LS_HIST = 'as_3d_hist_v2';
+  const LS_HIST = 'as_3d_hist_v3';
   const LS_GAMES = 'as_3d_games_v1';
 
   const ROW_RE = /(20\d{10,})\s+(\d)\s+(Big|Small)/gi;
   const BAL_RE = /[₹]\s*([\d,]+\.?\d*)/;
 
   const DEFAULTS = {
-    realMode: false,      // Default SIM for safe test; tap badge to switch REAL
-    playPct: 5,           // % of current balance distributed across Round 1 levels (5% fits R1+R2 on ₹1000)
-    levels: 4,            // Default 4 levels per round (customizable 1..25)
-    mult: 2,              // 2 = 2X, 3 = 3X (Round 2 continues same progression)
-    targetProfit: 500,    // Auto-stop profit target (Rs)
-    roundSec: 30,         // 30 or 60
-    randAutoScan: true,   // Auto-click Random button once per period
-    patFallback: true,    // Allow high-confirm pattern fallback on mismatch / scan error
+    realMode: false,        // Default SIM for safe testing; tap badge to switch REAL
+    playPct: 5,             // % of current balance distributed across Round 1 levels
+    levels: 4,              // Levels per round (customizable 1..25 for 2X, 1..16 for 3X)
+    mult: 2,                // 2 = 2X, 3 = 3X (Round 2 continues straight from Round 1)
+    targetProfit: 500,      // Auto-stop profit target (Rs)
+    roundSec: 30,           // 30 or 60
+    trendMode: 'confirm',   // 'confirm' (STRICT: channel + trend match) | 'flex' (channel primary)
+    randFilter: false,      // Optional 5s Random button confirmation filter
+    randAutoScan: true,     // Auto-click Random once per period when randFilter is ON
     simBalance: 1000,
   };
 
@@ -95,10 +96,12 @@
   }
 
   let cfg = lsGet(LS_CFG, Object.assign({}, DEFAULTS));
-  cfg.levels = Math.max(1, Math.min(25, Math.floor(Number(cfg.levels) || 4)));
   cfg.mult = Number(cfg.mult) === 3 ? 3 : 2;
+  cfg.levels = Math.max(1, Math.min(cfg.mult === 3 ? 16 : 25, Math.floor(Number(cfg.levels) || 4)));
   cfg.playPct = Math.max(1, Math.min(100, Number(cfg.playPct) || 5));
-  if (typeof cfg.patFallback !== 'boolean') cfg.patFallback = true;
+  if (cfg.trendMode !== 'confirm' && cfg.trendMode !== 'flex') cfg.trendMode = 'confirm';
+  cfg.randFilter = !!cfg.randFilter;
+  cfg.randAutoScan = cfg.randAutoScan !== false;
 
   let uiState = lsGet(LS_UI, { min: false, hidden: false, showHist: true });
   let games = loadGames();
@@ -106,10 +109,10 @@
 
   const state = {
     running: false,
-    round: 1,                // 1 or 2
-    level: 0,                // 0 .. cfg.levels - 1 inside current round
-    waitingVirtualWin: false,// True after R1 ends until 1 virtual win occurs on final signal
-    sessionPool: 0,          // Locked R1 pool for current cycle
+    round: 1,                  // 1 or 2
+    level: 0,                  // 0 .. cfg.levels - 1
+    waitingVirtualWin: false,  // After R1 finishes, wait 1 virtual win before R2
+    sessionPool: 0,
     r1Plan: [],
     r2Plan: [],
     balance: cfg.simBalance,
@@ -117,22 +120,33 @@
     wins: Number(savedHist.wins) || 0,
     losses: Number(savedHist.losses) || 0,
     historyLog: Array.isArray(savedHist.rows) ? savedHist.rows.slice(0, MAX_HISTORY) : [],
-    pendingBet: null,        // { period, pick, predPick, randPick, patPick, confirmSource, stake, real, round, level }
-    lastEval: null,          // { period, predPick, randPick, patPick, confirmPick, confirmSource, isVirtualWait }
+
+    // Dual-Anchor Sync State (hidden logic)
+    dualReady: false,
+    topPick: null,             // CH-A ('B' | 'S')
+    botPick: null,             // CH-B ('B' | 'S')
+    activeChannel: null,       // 'TOP' | 'BOT' | 'BOTH' | null
+    channelWait: true,         // Start in 1-round sync wait; also triggers on switch/miss
+    channelNote: 'Syncing',
+
+    // 10-Period Trend Confirmation
+    trendPick: null,           // 'B' | 'S' | null
+    trendStrong: false,
+
+    // Optional Random 5s Bubble Filter
+    randPeriod: null,
+    randStatus: 'idle',        // 'idle' | 'checking' | 'done' | 'error'
+    randCountdown: 0,
+    randNum: null,
+    randPick: null,
+
+    // Final Verdict
+    confirmPick: null,         // 'B' | 'S' | null
+    confirmSource: null,       // 'SYNC' | 'TRIPLE' | 'MATCH' | 'LOCK' | null
+    pendingBet: null,
+    lastEval: null,
     lastAnalyzedPeriod: null,
     lastTargetPer: null,
-    predPick: null,          // 'B' | 'S' | null
-    predReady: false,
-    patPick: null,           // 'B' | 'S' | null
-    patActive: false,
-    randPeriod: null,
-    randStatus: 'idle',      // 'idle' | 'checking' | 'done' | 'error'
-    randCountdown: 0,        // 5..1 during bubbling
-    randNum: null,
-    randPick: null,          // 'B' | 'S' | null
-    rawConfirmPick: null,    // Pre-transform consensus pick (for agreeing badges)
-    confirmPick: null,       // Final pick placed on bet & displayed on 3D orb
-    confirmSource: null,     // 'TRIPLE' | 'MATCH' | 'PATTERN' | null
     uiBusy: false,
   };
 
@@ -200,8 +214,6 @@
   }
 
   /* ================= 2-Round Continuation Plan ================= */
-  // Round 1 distributes pool across M^0 .. M^(L-1) (e.g., 1, 2, 4, 8 for L=4, M=2)
-  // Round 2 continues straight with M^L .. M^(2L-1) (e.g., 16, 32, 64, 128)
   function buildTwoRoundSchedule(pool, levels, mult) {
     const M = Number(mult) === 3 ? 3 : 2;
     const maxL = M === 3 ? 16 : 25;
@@ -279,7 +291,7 @@
       catch (e) { return b.period > a.period ? 1 : -1; }
     });
 
-    return found;
+    return found; // newest first
   }
 
   function scrapeBalance() {
@@ -320,32 +332,134 @@
     return cfg.roundSec - (Math.floor(Date.now() / 1000) % cfg.roundSec);
   }
 
-  /* ===================== Internal Signal Cores (Hidden) ===================== */
-  function computePredictorSignal(newestFirstRows, targetPer) {
-    if (!newestFirstRows || newestFirstRows.length < 5 || !targetPer) {
-      return { ready: false, pick: null };
+  /* ================= Dual-Anchor & Trend Core (Hidden) ================= */
+  // Sliding anchor calculation over the 10 visible history rows (newestFirstRows):
+  //   CH-A (Top):    singleDigit(row[1].num + lastDigit(row[0].period))
+  //   CH-B (Bottom): singleDigit(row[1].num + lastDigit(row[9].period))
+  function computeDualAnchor(newestFirstRows) {
+    if (!newestFirstRows || newestFirstRows.length < 10) {
+      return { ready: false, topPick: null, botPick: null };
     }
-    const digits = String(targetPer).replace(/\D/g, '');
-    if (!digits) return { ready: false, pick: null };
+    const topStr = String(newestFirstRows[0].period).replace(/\D/g, '');
+    const botStr = String(newestFirstRows[9].period).replace(/\D/g, '');
+    if (!topStr || !botStr) {
+      return { ready: false, topPick: null, botPick: null };
+    }
 
-    const pLast = Number(digits.slice(-1));
-    const fifthNum = Number(newestFirstRows[4].num);
-    const basePick = singleDigit(pLast + fifthNum) >= 5 ? 'B' : 'S';
-    const isOddPeriod = (pLast % 2) === 1;
-    const pick = isOddPeriod ? basePick : (basePick === 'B' ? 'S' : 'B');
-    return { ready: true, pick };
+    const secondNum = Number(newestFirstRows[1].num);
+    const topLast = Number(topStr.slice(-1));
+    const botLast = Number(botStr.slice(-1));
+
+    const topDigit = singleDigit(secondNum + topLast);
+    const botDigit = singleDigit(secondNum + botLast);
+
+    return {
+      ready: true,
+      topPick: topDigit >= 5 ? 'B' : 'S',
+      botPick: botDigit >= 5 ? 'B' : 'S',
+    };
   }
 
-  function detectHighPattern(newestFirstRows) {
-    if (!newestFirstRows || newestFirstRows.length < 5) {
-      return { active: false, pick: null };
+  // Updates active channel after each settled period; enforces 1-round WAIT on switch/miss
+  function updateChannelAfterResult(topPick, botPick, actualSize) {
+    if (!topPick || !botPick || !actualSize) return;
+    const topHit = topPick === actualSize;
+    const botHit = botPick === actualSize;
+
+    if (state.channelWait || !state.activeChannel) {
+      if (topHit && botHit) {
+        state.activeChannel = 'BOTH';
+        state.channelWait = false;
+        state.channelNote = 'Synced';
+      } else if (topHit) {
+        state.activeChannel = 'TOP';
+        state.channelWait = false;
+        state.channelNote = 'A-Lock';
+      } else if (botHit) {
+        state.activeChannel = 'BOT';
+        state.channelWait = false;
+        state.channelNote = 'B-Lock';
+      } else {
+        state.activeChannel = null;
+        state.channelWait = true;
+        state.channelNote = 'Syncing';
+      }
+      return;
     }
 
-    const h10 = newestFirstRows.slice(0, 10).reverse();
+    if (state.activeChannel === 'BOTH') {
+      if (topHit && botHit) {
+        state.activeChannel = 'BOTH';
+        state.channelWait = false;
+        state.channelNote = 'Synced';
+      } else {
+        state.activeChannel = null;
+        state.channelWait = true;
+        state.channelNote = 'Re-sync';
+      }
+      return;
+    }
+
+    if (state.activeChannel === 'TOP') {
+      if (topHit) {
+        state.activeChannel = 'TOP';
+        state.channelWait = false;
+        state.channelNote = 'A-Lock';
+      } else {
+        state.activeChannel = null;
+        state.channelWait = true;
+        state.channelNote = botHit ? 'Shift' : 'Re-sync';
+      }
+      return;
+    }
+
+    if (state.activeChannel === 'BOT') {
+      if (botHit) {
+        state.activeChannel = 'BOT';
+        state.channelWait = false;
+        state.channelNote = 'B-Lock';
+      } else {
+        state.activeChannel = null;
+        state.channelWait = true;
+        state.channelNote = topHit ? 'Shift' : 'Re-sync';
+      }
+    }
+  }
+
+  function getActiveAnchorPick() {
+    if (!state.dualReady || state.channelWait || !state.activeChannel) return null;
+    if (state.activeChannel === 'TOP') return state.topPick;
+    if (state.activeChannel === 'BOT') return state.botPick;
+    if (state.activeChannel === 'BOTH') {
+      return state.topPick === state.botPick ? state.topPick : null;
+    }
+    return null;
+  }
+
+  // 10-Period Trend Confirmation Engine
+  function detectTrendSignal(newestFirstRows) {
+    if (!newestFirstRows || newestFirstRows.length < 4) {
+      return { pick: null, strong: false };
+    }
+
+    const h10 = newestFirstRows.slice(0, 10).reverse(); // oldest -> newest
     const seq = h10.map(x => x.size);
     const n = seq.length;
     const last = seq[n - 1];
+    const prev1 = seq[n - 2];
     const opp = last === 'B' ? 'S' : 'B';
+
+    let bScore = 0, sScore = 0;
+    for (let i = 0; i < n; i++) {
+      const w = i >= n - 5 ? 2 : 1;
+      if (seq[i] === 'B') bScore += w;
+      else sScore += w;
+    }
+
+    let flips = 0;
+    for (let i = 1; i < n; i++) {
+      if (seq[i] !== seq[i - 1]) flips++;
+    }
 
     let tailStreak = 1;
     for (let i = n - 2; i >= 0; i--) {
@@ -353,85 +467,68 @@
       else break;
     }
 
-    let tailAlt = 1;
-    for (let i = n - 2; i >= 0; i--) {
-      if (seq[i] !== seq[i + 1]) tailAlt++;
-      else break;
-    }
-
+    const tail4 = n >= 4 ? seq.slice(-4).join('') : '';
     const tail5 = n >= 5 ? seq.slice(-5).join('') : '';
     const tail6 = n >= 6 ? seq.slice(-6).join('') : '';
 
-    if (tailStreak >= 7) return { active: true, pick: opp };
-    if (tailStreak >= 3 && tailStreak <= 6) return { active: true, pick: last };
-    if (tail6 === 'BBSSBB') return { active: true, pick: 'S' };
-    if (tail6 === 'SSBBSS') return { active: true, pick: 'B' };
-    if (tail5 === 'BBSSB') return { active: true, pick: 'B' };
-    if (tail5 === 'SSBBS') return { active: true, pick: 'S' };
-    if (tailAlt >= 5) return { active: true, pick: opp };
+    if (tailStreak >= 7) return { pick: opp, strong: true };
+    if (tailStreak >= 3 && tailStreak <= 6) return { pick: last, strong: true };
+    if (tail6 === 'BBSSBB') return { pick: 'S', strong: true };
+    if (tail6 === 'SSBBSS') return { pick: 'B', strong: true };
+    if (tail5 === 'BBSSB') return { pick: 'B', strong: true };
+    if (tail5 === 'SSBBS') return { pick: 'S', strong: true };
+    if (tail4 === 'BBSS') return { pick: 'S', strong: true };
+    if (tail4 === 'SSBB') return { pick: 'B', strong: true };
+    if (flips >= 6 && last !== prev1) return { pick: opp, strong: true };
 
     if (n >= 6) {
       const b1 = seq.slice(-6, -3).join('');
       const b2 = seq.slice(-3).join('');
       if (b1 === b2 && b1 !== 'BBB' && b1 !== 'SSS') {
-        return { active: true, pick: b1[0] };
+        return { pick: b1[0], strong: true };
       }
     }
 
-    if (n >= 10) {
-      const bCount = seq.filter(x => x === 'B').length;
-      const sCount = n - bCount;
-      if (bCount >= 8 && last === 'B') return { active: true, pick: 'B' };
-      if (sCount >= 8 && last === 'S') return { active: true, pick: 'S' };
-    }
+    if (bScore >= sScore + 3) return { pick: 'B', strong: true };
+    if (sScore >= bScore + 3) return { pick: 'S', strong: true };
 
-    return { active: false, pick: null };
-  }
-
-  // Silent parity adjustment on the final consensus signal (never shown on UI)
-  function applyFinalTransform(rawPick, targetPer) {
-    if (!rawPick) return null;
-    const digits = String(targetPer || '').replace(/\D/g, '');
-    if (!digits) return rawPick;
-    const lastDigit = Number(digits.slice(-1));
-    return (lastDigit % 2) === 1 ? rawPick : (rawPick === 'B' ? 'S' : 'B');
+    const rec3B = seq.slice(-3).filter(x => x === 'B').length;
+    return { pick: rec3B >= 2 ? 'B' : 'S', strong: false };
   }
 
   function updateConfirmDecision() {
-    let rawPick = null;
+    const anchorPick = getActiveAnchorPick();
+    let pick = null;
     let source = null;
 
-    if (state.predReady && state.predPick && state.randStatus === 'done' && state.randPick) {
-      if (state.predPick === state.randPick) {
-        rawPick = state.predPick;
-        source = (state.patActive && state.patPick === state.predPick) ? 'TRIPLE' : 'MATCH';
-      } else if (cfg.patFallback && state.patActive && state.patPick) {
-        rawPick = state.patPick;
-        source = 'PATTERN';
+    if (anchorPick) {
+      const trendMatch = !!state.trendPick && state.trendPick === anchorPick;
+      if (cfg.trendMode === 'confirm' && !trendMatch) {
+        pick = null;
+        source = 'T-WAIT';
+      } else if (cfg.randFilter) {
+        if (state.randStatus === 'done' && state.randPick === anchorPick) {
+          pick = anchorPick;
+          source = trendMatch ? 'TRIPLE' : 'MATCH';
+        } else {
+          pick = null;
+          source = state.randStatus === 'done' ? 'R-WAIT' : null;
+        }
+      } else {
+        pick = anchorPick;
+        source = trendMatch ? (state.trendStrong ? 'SYNC+' : 'SYNC') : 'LOCK';
       }
-    } else if (
-      state.randStatus === 'error' &&
-      cfg.patFallback &&
-      state.patActive &&
-      state.patPick &&
-      state.predReady &&
-      state.predPick === state.patPick
-    ) {
-      rawPick = state.patPick;
-      source = 'PATTERN';
     }
 
-    const finalPick = applyFinalTransform(rawPick, state.lastTargetPer);
-
-    state.rawConfirmPick = rawPick;
-    state.confirmPick = finalPick;
+    state.confirmPick = pick;
     state.confirmSource = source;
 
     if (state.lastEval && state.lastEval.period === state.lastTargetPer) {
-      state.lastEval.predPick = state.predPick;
+      state.lastEval.topPick = state.topPick;
+      state.lastEval.botPick = state.botPick;
+      state.lastEval.trendPick = state.trendPick;
       state.lastEval.randPick = state.randPick;
-      state.lastEval.patPick = state.patPick;
-      state.lastEval.confirmPick = finalPick;
+      state.lastEval.confirmPick = pick;
       state.lastEval.confirmSource = source;
     }
   }
@@ -515,12 +612,13 @@
   }
 
   async function triggerRandomCheck(targetPer, isManual) {
+    if (!cfg.randFilter) return false;
     if (state.uiBusy || state.pendingBet) return false;
     if (!isManual && state.randPeriod === targetPer && (state.randStatus === 'checking' || state.randStatus === 'done' || state.randStatus === 'error')) {
       return false;
     }
     if (scrapeTimerSec() <= (isManual ? RAND_MANUAL_MIN_LEFT : RAND_MIN_SEC_LEFT)) {
-      if (isManual) showToast('Low time for Random');
+      if (isManual) showToast('Low time');
       return false;
     }
 
@@ -536,16 +634,14 @@
     state.randCountdown = Math.ceil(RAND_BUBBLE_MS / 1000);
     state.randNum = null;
     state.randPick = null;
-    state.rawConfirmPick = null;
     state.confirmPick = null;
     state.confirmSource = null;
     renderUI();
 
     try {
       if (findActivePopup()) await closeGamePopup();
-
       randBtn.click();
-      showToast('Random bubbling (5s)...');
+      showToast('Scanning (5s)...');
 
       const bubbleStart = Date.now();
       while (true) {
@@ -583,17 +679,12 @@
         await closeGamePopup();
         state.randStatus = 'error';
         updateConfirmDecision();
-        if (state.confirmPick) {
-          showToast(`Signal ready: ${state.confirmPick === 'B' ? 'BIG' : 'SMALL'}`);
-        } else {
-          showToast('Random read failed — tap RAND');
-        }
+        showToast('Scan failed — tap RAND');
         return false;
       }
 
       await sleep(260);
       await closeGamePopup();
-
       if (state.lastTargetPer && state.lastTargetPer !== targetPer) return false;
 
       state.randNum = digit;
@@ -602,10 +693,9 @@
       updateConfirmDecision();
 
       if (state.confirmPick) {
-        const sideLabel = state.confirmPick === 'B' ? 'BIG' : 'SMALL';
-        showToast(`${state.confirmSource}: ${sideLabel}`);
+        showToast(`${state.confirmSource}: ${state.confirmPick === 'B' ? 'BIG' : 'SMALL'}`);
       } else {
-        showToast(`No match (Rand ${digit}) — WAIT`);
+        showToast('Filtered — WAIT');
       }
       return true;
     } catch (e) {
@@ -726,7 +816,6 @@
       return;
     }
 
-    // Refresh R1 pool on fresh live balance right before committing R1 L1 stake
     if (state.round === 1 && state.level === 0) {
       if (cfg.realMode) {
         const liveBal = scrapeBalance();
@@ -745,10 +834,11 @@
     const betObj = {
       period: targetPeriod,
       pick,
-      predPick: state.predPick,
+      topPick: state.topPick,
+      botPick: state.botPick,
+      trendPick: state.trendPick,
       randPick: state.randPick,
-      patPick: state.patPick,
-      confirmSource: state.confirmSource || 'MATCH',
+      confirmSource: state.confirmSource || 'SYNC',
       stake,
       real: cfg.realMode,
       round: state.round,
@@ -833,7 +923,7 @@
         position: fixed !important;
         top: 56px;
         right: 8px;
-        width: 264px !important;
+        width: 266px !important;
         max-height: 85vh;
         overflow-y: auto;
         overflow-x: hidden;
@@ -862,18 +952,9 @@
       #as-root:not(.nx-min) .nx-mini-orb { display: none !important; }
 
       .nx-mini-orb {
-        position: relative;
-        width: 46px;
-        height: 46px;
-        border-radius: 50%;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        font-size: 20px;
-        font-weight: 900;
-        color: #fff;
-        cursor: pointer;
-        touch-action: none;
+        position: relative; width: 46px; height: 46px; border-radius: 50%;
+        display: flex; align-items: center; justify-content: center;
+        font-size: 20px; font-weight: 900; color: #fff; cursor: pointer; touch-action: none;
         text-shadow: 0 2px 4px rgba(0,0,0,0.65);
         background: radial-gradient(circle at 32% 28%, #fde68a 0%, #f59e0b 32%, #92400e 76%, #291505 100%);
         box-shadow: 0 8px 18px rgba(0,0,0,0.72), 0 0 18px rgba(245,158,11,0.5), inset 0 2px 4px rgba(255,255,255,0.55), inset 0 -5px 8px rgba(0,0,0,0.45);
@@ -898,17 +979,14 @@
 
       /* Main 3D Extruded Hardware Chassis */
       .nx-chassis {
-        position: relative;
-        border-radius: 18px;
+        position: relative; border-radius: 18px;
         background: linear-gradient(155deg, #202b42 0%, #101727 42%, #090e1a 100%);
         border-top: 1.5px solid rgba(255,255,255,0.28);
         border-left: 1px solid rgba(255,255,255,0.16);
         border-right: 1px solid rgba(0,0,0,0.65);
         border-bottom: 5px solid #04070e;
         box-shadow: 0 16px 32px rgba(0,0,0,0.82), 0 5px 0 #0a0f1d, 0 0 26px rgba(245,158,11,0.14), inset 0 1px 0 rgba(255,255,255,0.2), inset 0 -3px 8px rgba(0,0,0,0.55);
-        transform: rotateX(1.5deg);
-        overflow: hidden;
-        color: #f8fafc;
+        transform: rotateX(1.5deg); overflow: hidden; color: #f8fafc;
       }
 
       /* Header */
@@ -974,26 +1052,35 @@
       .nx-meta b { color: #f8fafc; font-weight: 800; }
       .nx-clock { color: #38bdf8 !important; font-variant-numeric: tabular-nums; }
 
-      /* 3-Input Check Strip */
-      .nx-tri { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 4px; align-items: stretch; margin-bottom: 6px; }
+      /* Signal Strip (3 boxes normally, 4 when RAND FILTER is ON) */
+      .nx-inputs {
+        display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; margin-bottom: 6px;
+      }
+      .nx-inputs.four {
+        grid-template-columns: repeat(4, 1fr);
+      }
+      .nx-inputs:not(.four) #nx-rnd-box { display: none; }
       .nx-dbox {
-        padding: 4px 3px; border-radius: 8px; text-align: center;
+        padding: 4px 2px; border-radius: 8px; text-align: center;
         background: linear-gradient(180deg, #162036 0%, #0b111e 100%);
         border: 1px solid rgba(255,255,255,0.12);
         box-shadow: 0 2px 0 #020617, inset 0 1px 0 rgba(255,255,255,0.14);
         transition: border-color 0.2s, box-shadow 0.2s;
       }
+      .nx-dbox.locked {
+        border-color: rgba(251,191,36,0.75);
+        box-shadow: 0 2px 0 #78350f, 0 0 8px rgba(251,191,36,0.28), inset 0 1px 0 rgba(254,243,199,0.25);
+      }
       .nx-dbox.agree {
-        border-color: rgba(16,185,129,0.75);
-        box-shadow: 0 2px 0 #064e3b, 0 0 8px rgba(16,185,129,0.32), inset 0 1px 0 rgba(167,243,208,0.28);
+        border-color: rgba(16,185,129,0.8);
+        box-shadow: 0 2px 0 #064e3b, 0 0 8px rgba(16,185,129,0.34), inset 0 1px 0 rgba(167,243,208,0.28);
       }
       .nx-dbox.rand-btn { cursor: pointer; }
-      .nx-dbox.rand-btn:active { transform: translateY(1px); }
-      .nx-dbox small { display: block; font-size: 6.8px; font-weight: 800; letter-spacing: 0.5px; color: #94a3b8; }
-      .nx-dbox b { display: block; font-size: 9.4px; font-weight: 900; color: #cbd5e1; white-space: nowrap; margin-top: 1px; }
+      .nx-dbox small { display: block; font-size: 6.5px; font-weight: 800; letter-spacing: 0.45px; color: #94a3b8; }
+      .nx-dbox b { display: block; font-size: 8.8px; font-weight: 900; color: #cbd5e1; white-space: nowrap; margin-top: 1px; }
       .nx-dbox b.B { color: #fbbf24; }
       .nx-dbox b.S { color: #38bdf8; }
-      .nx-dbox b.chk { color: #fde68a; font-size: 8.6px; }
+      .nx-dbox b.chk { color: #fde68a; font-size: 7.8px; }
       .nx-dbox b.off { color: #64748b; }
 
       /* Confirm 3D Chamber */
@@ -1006,7 +1093,7 @@
       }
       .nx-chamber.small { background: radial-gradient(circle at 22% 50%, rgba(56,189,248,0.14) 0%, transparent 55%), linear-gradient(180deg, #050811 0%, #0c1322 50%, #070b16 100%); }
       .nx-chamber.hold { background: radial-gradient(circle at 22% 50%, rgba(251,191,36,0.14) 0%, transparent 55%), linear-gradient(180deg, #050811 0%, #14120a 50%, #070b16 100%); }
-      .nx-chamber.triple { border-color: rgba(16,185,129,0.5); box-shadow: inset 0 6px 14px rgba(0,0,0,0.85), 0 0 14px rgba(16,185,129,0.22); }
+      .nx-chamber.triple { border-color: rgba(16,185,129,0.55); box-shadow: inset 0 6px 14px rgba(0,0,0,0.85), 0 0 14px rgba(16,185,129,0.24); }
       .nx-orb-stage { width: 52px; height: 56px; display: flex; flex-direction: column; align-items: center; justify-content: center; flex-shrink: 0; }
       .nx-orb {
         position: relative; width: 46px; height: 46px; border-radius: 50%;
@@ -1048,7 +1135,6 @@
         background: rgba(16,185,129,0.18); color: #34d399; border: 1px solid rgba(16,185,129,0.5);
       }
       .nx-sig-tag.triple { background: linear-gradient(90deg, rgba(16,185,129,0.28), rgba(251,191,36,0.25)); color: #6ee7b7; border-color: #34d399; }
-      .nx-sig-tag.pat { background: rgba(56,189,248,0.18); color: #7dd3fc; border-color: rgba(56,189,248,0.55); }
       .nx-sig-tag.hold { background: rgba(245,158,11,0.2); color: #fbbf24; border-color: rgba(245,158,11,0.55); }
       .nx-sig-tag.sync { background: rgba(148,163,184,0.16); color: #cbd5e1; border-color: rgba(148,163,184,0.35); }
       .nx-sig-word {
@@ -1070,9 +1156,7 @@
         font-size: 7.8px; font-weight: 900; letter-spacing: 0.4px;
         background: rgba(16,185,129,0.2); border: 1px solid rgba(16,185,129,0.55); color: #6ee7b7;
       }
-      .nx-rbadge.r2 {
-        background: rgba(245,158,11,0.24); border-color: rgba(245,158,11,0.7); color: #fde68a;
-      }
+      .nx-rbadge.r2 { background: rgba(245,158,11,0.24); border-color: rgba(245,158,11,0.7); color: #fde68a; }
       .nx-node {
         flex: 1 0 14%; min-width: 22px; height: 17px; border-radius: 5px;
         display: flex; align-items: center; justify-content: center;
@@ -1178,7 +1262,6 @@
       .nx-skip { color: #fbbf24 !important; font-weight: 800; }
       .nx-b { color: #fbbf24 !important; font-weight: 900; }
       .nx-s { color: #38bdf8 !important; font-weight: 900; }
-      .nx-src { font-size: 6.4px; color: #94a3b8; margin-left: 1px; font-weight: 800; }
       .nx-rtag { font-size: 6.2px; color: #fbbf24; margin-right: 2px; font-weight: 900; }
 
       /* Toast */
@@ -1231,18 +1314,22 @@
             <b class="nx-clock" id="nx-tm">00:30</b>
           </div>
 
-          <div class="nx-tri">
-            <div class="nx-dbox" id="nx-pred-box">
-              <small>PRED</small>
-              <b id="nx-pred-val">—</b>
+          <div class="nx-inputs${cfg.randFilter ? ' four' : ''}" id="nx-inputs">
+            <div class="nx-dbox" id="nx-cha-box">
+              <small>CH-A</small>
+              <b id="nx-cha-val">—</b>
             </div>
-            <div class="nx-dbox rand-btn" id="nx-rand-box" title="Tap to scan Random (5s)">
+            <div class="nx-dbox" id="nx-chb-box">
+              <small>CH-B</small>
+              <b id="nx-chb-val">—</b>
+            </div>
+            <div class="nx-dbox" id="nx-tr-box">
+              <small>TREND</small>
+              <b id="nx-tr-val">—</b>
+            </div>
+            <div class="nx-dbox rand-btn" id="nx-rnd-box" title="Tap to scan (5s)">
               <small>RAND ↻</small>
-              <b id="nx-rand-val">—</b>
-            </div>
-            <div class="nx-dbox" id="nx-pat-box">
-              <small>PAT</small>
-              <b id="nx-pat-val">—</b>
+              <b id="nx-rnd-val">—</b>
             </div>
           </div>
 
@@ -1254,7 +1341,7 @@
             <div class="nx-sig-info">
               <span class="nx-sig-tag sync" id="nx-tag">SYNCING</span>
               <div class="nx-sig-word idle" id="nx-word">WAIT</div>
-              <div class="nx-sig-sub" id="nx-sigsub">Checking signals...</div>
+              <div class="nx-sig-sub" id="nx-sigsub">Checking feed...</div>
             </div>
           </div>
 
@@ -1305,20 +1392,27 @@
               </div>
               <div><label>TARGET ₹</label><input type="number" id="nx-in-target" min="10" value="${cfg.targetProfit}"></div>
               <div>
-                <label>RANDOM SCAN</label>
+                <label>TREND GUARD</label>
+                <select id="nx-in-tmode">
+                  <option value="confirm" ${cfg.trendMode === 'confirm' ? 'selected' : ''}>STRICT</option>
+                  <option value="flex" ${cfg.trendMode === 'flex' ? 'selected' : ''}>FLEX</option>
+                </select>
+              </div>
+              <div>
+                <label>RAND FILTER</label>
+                <select id="nx-in-rfilt">
+                  <option value="false" ${!cfg.randFilter ? 'selected' : ''}>OFF</option>
+                  <option value="true" ${cfg.randFilter ? 'selected' : ''}>ON (5s)</option>
+                </select>
+              </div>
+              <div>
+                <label>RAND SCAN</label>
                 <select id="nx-in-rscan">
                   <option value="true" ${cfg.randAutoScan ? 'selected' : ''}>AUTO</option>
                   <option value="false" ${!cfg.randAutoScan ? 'selected' : ''}>MANUAL</option>
                 </select>
               </div>
               <div>
-                <label>PAT FALLBACK</label>
-                <select id="nx-in-pat">
-                  <option value="true" ${cfg.patFallback ? 'selected' : ''}>ON</option>
-                  <option value="false" ${!cfg.patFallback ? 'selected' : ''}>OFF</option>
-                </select>
-              </div>
-              <div style="grid-column:span 2;">
                 <label>ROUND LENGTH</label>
                 <select id="nx-in-round">
                   <option value="30" ${cfg.roundSec === 30 ? 'selected' : ''}>30 SEC</option>
@@ -1342,7 +1436,7 @@
           <div class="nx-tbl-wrap" id="nx-twrap" style="display:${uiState.showHist ? 'block' : 'none'}">
             <table class="nx-tbl">
               <thead>
-                <tr><th>PER</th><th>P/R/PT</th><th>CFM</th><th>RES</th><th>BET</th><th>ST</th></tr>
+                <tr><th>PER</th><th>A/B/T</th><th>CFM</th><th>RES</th><th>BET</th><th>ST</th></tr>
               </thead>
               <tbody id="nx-tbody">
                 <tr><td colspan="6" style="color:#64748b;padding:12px;">Waiting for round...</td></tr>
@@ -1429,7 +1523,8 @@
       renderUI();
     });
 
-    document.getElementById('nx-rand-box').addEventListener('click', () => {
+    document.getElementById('nx-rnd-box').addEventListener('click', () => {
+      if (!cfg.randFilter) return;
       if (!state.lastTargetPer) return showToast('Waiting for game...');
       triggerRandomCheck(state.lastTargetPer, true);
     });
@@ -1443,19 +1538,17 @@
       if (state.pendingBet && state.pendingBet.period === state.lastTargetPer) {
         return showToast('Already placed');
       }
-      if (state.waitingVirtualWin) {
-        return showToast('Waiting for 1 win');
-      }
+      if (state.waitingVirtualWin) return showToast('Waiting for 1 win');
+      if (state.channelWait) return showToast('Syncing channel...');
       if (state.confirmPick) {
         placeBet(state.lastTargetPer, state.confirmPick, true);
         return;
       }
-      if (state.randStatus !== 'done' || state.randPeriod !== state.lastTargetPer) {
-        showToast('Checking Random (5s)...');
+      if (cfg.randFilter && (state.randStatus !== 'done' || state.randPeriod !== state.lastTargetPer)) {
         triggerRandomCheck(state.lastTargetPer, true);
         return;
       }
-      showToast('No confirmed signal — WAIT');
+      showToast('Waiting confirmation...');
     });
 
     document.getElementById('nx-gamesbtn').addEventListener('click', () => {
@@ -1539,8 +1632,9 @@
       const maxL = cfg.mult === 3 ? 16 : 25;
       cfg.levels = Math.min(maxL, Math.max(1, Math.floor(Number(document.getElementById('nx-in-lvl').value) || 4)));
       cfg.targetProfit = Math.max(10, Number(document.getElementById('nx-in-target').value) || 500);
+      cfg.trendMode = document.getElementById('nx-in-tmode').value === 'flex' ? 'flex' : 'confirm';
+      cfg.randFilter = document.getElementById('nx-in-rfilt').value === 'true';
       cfg.randAutoScan = document.getElementById('nx-in-rscan').value === 'true';
-      cfg.patFallback = document.getElementById('nx-in-pat').value === 'true';
       cfg.roundSec = Number(document.getElementById('nx-in-round').value) === 60 ? 60 : 30;
       lsSet(LS_CFG, cfg);
       resetCyclePool();
@@ -1558,6 +1652,9 @@
       state.wins = 0;
       state.losses = 0;
       state.pendingBet = null;
+      state.activeChannel = null;
+      state.channelWait = true;
+      state.channelNote = 'Syncing';
       state.historyLog = [];
       saveHistory();
       if (!cfg.realMode) state.balance = cfg.simBalance;
@@ -1628,68 +1725,82 @@
     modeEl.textContent = cfg.realMode ? 'REAL' : 'SIM';
     modeEl.className = 'nx-mode ' + (cfg.realMode ? 'real' : 'sim');
 
+    const inputsWrap = document.getElementById('nx-inputs');
+    inputsWrap.classList.toggle('four', !!cfg.randFilter);
+
     const hasConfirm = !!state.confirmPick;
     const isWaitWin = state.waitingVirtualWin;
-    const isWaitMismatch = !hasConfirm && state.predReady && (state.randStatus === 'done' || state.randStatus === 'error');
+    const isSyncWait = state.channelWait;
+    const isWaitFilter = !hasConfirm && !isSyncWait && (state.confirmSource === 'T-WAIT' || state.confirmSource === 'R-WAIT');
 
     // LED Header Status
     const ledEl = document.getElementById('nx-led');
     const subStat = document.getElementById('nx-substat');
-    if (state.running && isWaitWin) {
+    if (state.running && (isWaitWin || isSyncWait || isWaitFilter)) {
       ledEl.className = 'nx-led hold';
-      subStat.textContent = 'WAIT 1 WIN';
-    } else if (state.running && isWaitMismatch) {
-      ledEl.className = 'nx-led hold';
-      subStat.textContent = 'WAIT SIGNAL';
+      subStat.textContent = isWaitWin ? 'WAIT 1 WIN' : (isSyncWait ? 'SYNCING' : 'HOLD');
     } else if (state.running) {
       ledEl.className = 'nx-led on';
-      subStat.textContent = state.round === 2 ? 'R2 ACTIVE' : (state.confirmSource === 'TRIPLE' ? 'TRIPLE LOCK' : 'ACTIVE');
+      subStat.textContent = state.round === 2 ? 'R2 ACTIVE' : 'LOCKED';
     } else {
       ledEl.className = 'nx-led';
-      subStat.textContent = isWaitWin ? 'R2 HOLD' : 'STANDBY';
+      subStat.textContent = isWaitWin ? 'R2 HOLD' : (isSyncWait ? 'SYNC MODE' : 'STANDBY');
     }
 
-    // 3-Input Strip (green glow when agreeing with consensus before final bet)
-    const predBox = document.getElementById('nx-pred-box');
-    const predEl = document.getElementById('nx-pred-val');
-    if (state.predReady && state.predPick) {
-      predEl.textContent = state.predPick === 'B' ? 'BIG' : 'SMALL';
-      predEl.className = state.predPick;
+    // Channel A / Channel B / Trend / Optional Random Boxes
+    const chaBox = document.getElementById('nx-cha-box');
+    const chaVal = document.getElementById('nx-cha-val');
+    if (state.dualReady && state.topPick) {
+      chaVal.textContent = state.topPick === 'B' ? 'BIG' : 'SMALL';
+      chaVal.className = state.topPick;
     } else {
-      predEl.textContent = '—';
-      predEl.className = 'off';
+      chaVal.textContent = '—';
+      chaVal.className = 'off';
     }
-    predBox.classList.toggle('agree', !!state.rawConfirmPick && state.predPick === state.rawConfirmPick);
+    chaBox.classList.toggle('locked', !isSyncWait && (state.activeChannel === 'TOP' || state.activeChannel === 'BOTH'));
+    chaBox.classList.toggle('agree', hasConfirm && (state.activeChannel === 'TOP' || state.activeChannel === 'BOTH') && state.topPick === state.confirmPick);
 
-    const randBox = document.getElementById('nx-rand-box');
-    const randEl = document.getElementById('nx-rand-val');
+    const chbBox = document.getElementById('nx-chb-box');
+    const chbVal = document.getElementById('nx-chb-val');
+    if (state.dualReady && state.botPick) {
+      chbVal.textContent = state.botPick === 'B' ? 'BIG' : 'SMALL';
+      chbVal.className = state.botPick;
+    } else {
+      chbVal.textContent = '—';
+      chbVal.className = 'off';
+    }
+    chbBox.classList.toggle('locked', !isSyncWait && (state.activeChannel === 'BOT' || state.activeChannel === 'BOTH'));
+    chbBox.classList.toggle('agree', hasConfirm && (state.activeChannel === 'BOT' || state.activeChannel === 'BOTH') && state.botPick === state.confirmPick);
+
+    const trBox = document.getElementById('nx-tr-box');
+    const trVal = document.getElementById('nx-tr-val');
+    if (state.trendPick) {
+      trVal.textContent = state.trendPick === 'B' ? 'BIG' : 'SMALL';
+      trVal.className = state.trendPick;
+    } else {
+      trVal.textContent = '—';
+      trVal.className = 'off';
+    }
+    trBox.classList.toggle('agree', hasConfirm && state.trendPick === state.confirmPick);
+
+    const rndBox = document.getElementById('nx-rnd-box');
+    const rndVal = document.getElementById('nx-rnd-val');
     if (state.randStatus === 'checking') {
-      randEl.textContent = state.randCountdown > 0 ? `BUBBLE ${state.randCountdown}s` : 'READ...';
-      randEl.className = 'chk';
+      rndVal.textContent = state.randCountdown > 0 ? `${state.randCountdown}s` : 'READ';
+      rndVal.className = 'chk';
     } else if (state.randStatus === 'done' && state.randPick) {
-      randEl.textContent = `${state.randPick === 'B' ? 'BIG' : 'SMALL'} (${state.randNum})`;
-      randEl.className = state.randPick;
+      rndVal.textContent = `${state.randPick}(${state.randNum})`;
+      rndVal.className = state.randPick;
     } else if (state.randStatus === 'error') {
-      randEl.textContent = 'RETRY';
-      randEl.className = 'chk';
+      rndVal.textContent = 'RETRY';
+      rndVal.className = 'chk';
     } else {
-      randEl.textContent = cfg.randAutoScan ? 'WAIT' : 'TAP';
-      randEl.className = 'off';
+      rndVal.textContent = cfg.randAutoScan ? 'WAIT' : 'TAP';
+      rndVal.className = 'off';
     }
-    randBox.classList.toggle('agree', !!state.rawConfirmPick && state.randStatus === 'done' && state.randPick === state.rawConfirmPick);
+    rndBox.classList.toggle('agree', cfg.randFilter && hasConfirm && state.randStatus === 'done' && state.randPick === state.confirmPick);
 
-    const patBox = document.getElementById('nx-pat-box');
-    const patEl = document.getElementById('nx-pat-val');
-    if (state.patActive && state.patPick) {
-      patEl.textContent = state.patPick === 'B' ? 'BIG' : 'SMALL';
-      patEl.className = state.patPick;
-    } else {
-      patEl.textContent = '—';
-      patEl.className = 'off';
-    }
-    patBox.classList.toggle('agree', !!state.rawConfirmPick && state.patActive && state.patPick === state.rawConfirmPick);
-
-    // Main 3D Chamber & Orb (Final Bet Side Only!)
+    // Main 3D Chamber & Orb
     const chamber = document.getElementById('nx-chamber');
     const orb = document.getElementById('nx-orb');
     const orbSh = document.getElementById('nx-orb-sh');
@@ -1700,29 +1811,27 @@
 
     if (hasConfirm) {
       const isBig = state.confirmPick === 'B';
-      const src = state.confirmSource || 'MATCH';
-      const isTriple = src === 'TRIPLE';
-      const isPat = src === 'PATTERN';
+      const isStrong = state.confirmSource === 'SYNC+' || state.confirmSource === 'TRIPLE';
 
       if (isWaitWin) {
         chamber.className = 'nx-chamber hold';
         orb.className = 'nx-orb wait'; orb.textContent = 'W';
         orbSh.className = 'nx-orb-shadow';
         miniOrb.className = 'nx-mini-orb wait'; miniOrb.textContent = 'W';
-        tag.className = 'nx-sig-tag hold'; tag.textContent = `R2 · WAIT WIN`;
+        tag.className = 'nx-sig-tag hold'; tag.textContent = 'R2 · WAIT 1 WIN';
         word.className = 'nx-sig-word ' + (isBig ? '' : 'small'); word.textContent = isBig ? 'BIG' : 'SMALL';
-        sub.textContent = 'Waiting for 1 win (no bet)';
+        sub.textContent = 'Observing 1 win (no bet)';
       } else {
-        chamber.className = 'nx-chamber' + (isBig ? '' : ' small') + (isTriple ? ' triple' : '');
+        chamber.className = 'nx-chamber' + (isBig ? '' : ' small') + (isStrong ? ' triple' : '');
         orb.className = 'nx-orb ' + (isBig ? '' : 'small'); orb.textContent = isBig ? 'B' : 'S';
         orbSh.className = 'nx-orb-shadow ' + (isBig ? '' : 'small');
         miniOrb.className = 'nx-mini-orb ' + (isBig ? '' : 'small'); miniOrb.textContent = isBig ? 'B' : 'S';
-        tag.className = 'nx-sig-tag' + (isTriple ? ' triple' : (isPat ? ' pat' : ''));
-        tag.textContent = `${src} · R${state.round} BET`;
+        tag.className = 'nx-sig-tag' + (isStrong ? ' triple' : '');
+        tag.textContent = isStrong ? `CONFIRMED · R${state.round}` : `READY · R${state.round}`;
         word.className = 'nx-sig-word ' + (isBig ? '' : 'small'); word.textContent = isBig ? 'BIG' : 'SMALL';
         sub.textContent = state.pendingBet
           ? `Placed R${state.pendingBet.round} ₹${fmt(state.pendingBet.stake)}`
-          : `Confirm R${state.round}: ₹${fmt(currentStake())}`;
+          : `Stake R${state.round}: ₹${fmt(currentStake())}`;
       }
     } else if (isWaitWin) {
       chamber.className = 'nx-chamber hold';
@@ -1731,37 +1840,37 @@
       miniOrb.className = 'nx-mini-orb wait'; miniOrb.textContent = 'W';
       tag.className = 'nx-sig-tag hold'; tag.textContent = 'R2 · WAIT 1 WIN';
       word.className = 'nx-sig-word idle'; word.textContent = 'HOLD';
-      sub.textContent = state.randStatus === 'checking'
-        ? (state.randCountdown > 0 ? `Reading after ${state.randCountdown}s...` : 'Reading Random...')
-        : 'Waiting for 1 confirmed win';
-    } else if (isWaitMismatch) {
+      sub.textContent = 'Waiting for 1 confirmed win';
+    } else if (isSyncWait) {
       chamber.className = 'nx-chamber hold';
       orb.className = 'nx-orb wait'; orb.textContent = 'W';
       orbSh.className = 'nx-orb-shadow';
       miniOrb.className = 'nx-mini-orb wait'; miniOrb.textContent = 'W';
-      tag.className = 'nx-sig-tag hold'; tag.textContent = 'MISMATCH · WAIT';
+      tag.className = 'nx-sig-tag hold'; tag.textContent = state.channelNote.toUpperCase();
       word.className = 'nx-sig-word idle'; word.textContent = 'WAIT';
-      sub.textContent = 'No match — do not bet';
+      sub.textContent = state.dualReady ? 'Syncing next round...' : 'Loading live history...';
+    } else if (isWaitFilter) {
+      chamber.className = 'nx-chamber hold';
+      orb.className = 'nx-orb wait'; orb.textContent = 'W';
+      orbSh.className = 'nx-orb-shadow';
+      miniOrb.className = 'nx-mini-orb wait'; miniOrb.textContent = 'W';
+      tag.className = 'nx-sig-tag hold'; tag.textContent = state.confirmSource === 'T-WAIT' ? 'TREND HOLD' : 'FILTER HOLD';
+      word.className = 'nx-sig-word idle'; word.textContent = 'WAIT';
+      sub.textContent = state.confirmSource === 'T-WAIT' ? 'Awaiting trend alignment' : 'Awaiting match';
     } else {
       chamber.className = 'nx-chamber';
       orb.className = 'nx-orb idle'; orb.textContent = '–';
       orbSh.className = 'nx-orb-shadow idle';
       miniOrb.className = 'nx-mini-orb idle'; miniOrb.textContent = '–';
-      if (state.randStatus === 'checking') {
-        tag.className = 'nx-sig-tag hold';
-        tag.textContent = state.randCountdown > 0 ? `BUBBLING ${state.randCountdown}s` : 'READING';
-        sub.textContent = state.randCountdown > 0
-          ? `Reading after ${state.randCountdown}s...`
-          : 'Reading Random result...';
-      } else {
-        tag.className = 'nx-sig-tag sync';
-        tag.textContent = 'CHECKING';
-        sub.textContent = cfg.randAutoScan ? 'Waiting for confirmation...' : 'Tap RAND to check';
-      }
+      tag.className = 'nx-sig-tag sync';
+      tag.textContent = state.randStatus === 'checking'
+        ? (state.randCountdown > 0 ? `SCAN ${state.randCountdown}s` : 'READING')
+        : 'CHECKING';
       word.className = 'nx-sig-word idle'; word.textContent = 'WAIT';
+      sub.textContent = cfg.randFilter && !cfg.randAutoScan ? 'Tap RAND to verify' : 'Evaluating live feed...';
     }
 
-    // Round + Dynamic Level LED Rail
+    // Round + Level LED Rail
     const railEl = document.getElementById('nx-rail');
     const activePlan = state.round === 2 ? state.r2Plan : state.r1Plan;
     const rBadge = `<div class="nx-rbadge${state.round === 2 ? ' r2' : ''}">${isWaitWin ? 'R2·W' : 'R' + state.round}</div>`;
@@ -1783,7 +1892,7 @@
     // Stats
     document.getElementById('nx-pool').textContent = '₹' + fmt(state.sessionPool);
     document.getElementById('nx-bal').textContent = '₹' + fmt(state.balance);
-    document.getElementById('nx-bet').textContent = (isWaitWin || isWaitMismatch)
+    document.getElementById('nx-bet').textContent = (isWaitWin || isSyncWait || isWaitFilter || !hasConfirm)
       ? 'WAIT'
       : '₹' + fmt(state.pendingBet ? state.pendingBet.stake : currentStake());
 
@@ -1807,10 +1916,9 @@
     const tbody = document.getElementById('nx-tbody');
     if (state.historyLog.length > 0) {
       tbody.innerHTML = state.historyLog.map(r => {
-        const tri = `${r.predPick || '–'}/${r.randPick || '–'}/${r.patPick || '–'}`;
-        const srcCh = r.confirmSource === 'TRIPLE' ? 'T' : (r.confirmSource === 'PATTERN' ? 'P' : (r.confirmSource === 'MATCH' ? 'M' : ''));
+        const abt = `${r.topPick || '–'}/${r.botPick || '–'}/${r.trendPick || '–'}`;
         const cfm = r.confirmPick
-          ? `<span class="${r.confirmPick === 'B' ? 'nx-b' : 'nx-s'}">${r.confirmPick}</span>${srcCh ? `<span class="nx-src">·${srcCh}</span>` : ''}`
+          ? `<span class="${r.confirmPick === 'B' ? 'nx-b' : 'nx-s'}">${r.confirmPick}</span>`
           : `<span class="nx-skip">W</span>`;
         const stCls = r.status === 'WIN' ? 'nx-w' : (r.status === 'LOSS' ? 'nx-l' : 'nx-skip');
         const rPrefix = r.isBet && r.round === 2 ? `<span class="nx-rtag">R2</span>` : '';
@@ -1818,7 +1926,7 @@
         return `
           <tr>
             <td>#${shortP(r.period)}</td>
-            <td>${tri}</td>
+            <td>${abt}</td>
             <td>${cfm}</td>
             <td>${r.resNum}(${r.resSize})</td>
             <td>${betStr}</td>
@@ -1861,6 +1969,10 @@
       if (matched) {
         const b = state.pendingBet;
         const won = b.pick === matched.size;
+
+        // Update active channel lock/wait status from actual settled result
+        updateChannelAfterResult(b.topPick, b.botPick, matched.size);
+
         if (won) {
           const profit = +(b.stake * PAYOUT).toFixed(2);
           if (!b.real) state.balance = +(state.balance + b.stake + profit).toFixed(2);
@@ -1873,7 +1985,6 @@
           state.losses++;
           if (b.round === 1) {
             if (state.level + 1 >= cfg.levels) {
-              // Round 1 exhausted -> pause betting until 1 virtual win occurs, then start Round 2
               state.round = 2;
               state.level = 0;
               state.waitingVirtualWin = true;
@@ -1890,13 +2001,13 @@
             }
           }
         }
+
         pushHistory({
           period: matched.period,
-          predPick: b.predPick,
-          randPick: b.randPick,
-          patPick: b.patPick,
+          topPick: b.topPick,
+          botPick: b.botPick,
+          trendPick: b.trendPick,
           confirmPick: b.pick,
-          confirmSource: b.confirmSource,
           resNum: matched.num,
           resSize: matched.size,
           stake: b.stake,
@@ -1911,13 +2022,14 @@
       state.lastEval = null;
     }
 
-    // 2. Settle Passive Evaluation / Virtual Win Wait (before Round 2)
+    // 2. Settle Passive Evaluation / Sync Wait / R2 Virtual Win Wait
     if (!settled && state.lastEval && gtePeriod(newest.period, state.lastEval.period)) {
       const matched = allFound.find(x => x.period === state.lastEval.period);
       if (matched) {
         const ev = state.lastEval;
-        let status = 'SKIP';
+        updateChannelAfterResult(ev.topPick, ev.botPick, matched.size);
 
+        let status = 'SKIP';
         if (ev.confirmPick) {
           const won = ev.confirmPick === matched.size;
           status = won ? 'WIN' : 'LOSS';
@@ -1938,11 +2050,10 @@
 
         pushHistory({
           period: matched.period,
-          predPick: ev.predPick,
-          randPick: ev.randPick,
-          patPick: ev.patPick,
+          topPick: ev.topPick,
+          botPick: ev.botPick,
+          trendPick: ev.trendPick,
           confirmPick: ev.confirmPick,
-          confirmSource: ev.confirmSource,
           resNum: matched.num,
           resSize: matched.size,
           stake: 0,
@@ -1959,40 +2070,47 @@
     const isNew = !state.lastAnalyzedPeriod || gtPeriod(newest.period, state.lastAnalyzedPeriod);
     if (isNew) {
       state.lastAnalyzedPeriod = newest.period;
-      const sig = computePredictorSignal(allFound, targetPer);
-      const pat = detectHighPattern(allFound);
-      state.predReady = sig.ready;
-      state.predPick = sig.pick;
-      state.patActive = pat.active;
-      state.patPick = pat.pick;
+      const dual = computeDualAnchor(allFound);
+      const trend = detectTrendSignal(allFound);
+
+      state.dualReady = dual.ready;
+      state.topPick = dual.topPick;
+      state.botPick = dual.botPick;
+      state.trendPick = trend.pick;
+      state.trendStrong = trend.strong;
+
       state.randPeriod = null;
       state.randStatus = 'idle';
       state.randCountdown = 0;
       state.randNum = null;
       state.randPick = null;
-      state.rawConfirmPick = null;
-      state.confirmPick = null;
-      state.confirmSource = null;
 
       state.lastEval = {
         period: targetPer,
-        predPick: state.predPick,
+        topPick: state.topPick,
+        botPick: state.botPick,
+        trendPick: state.trendPick,
         randPick: null,
-        patPick: state.patPick,
         confirmPick: null,
         confirmSource: null,
         isVirtualWait: state.running && state.waitingVirtualWin,
       };
+
+      updateConfirmDecision();
 
       if (state.running && state.pnl >= cfg.targetProfit) {
         stopBot(`Target ₹${fmt(cfg.targetProfit)} reached`);
       }
     }
 
-    // 4. Auto-Click Random Button once per period (5s bubble wait)
+    // 4. Optional Random 5s Bubble Scan (only when randFilter is ON and anchor+trend passed)
+    const anchorReady = getActiveAnchorPick();
+    const trendReadyForScan = cfg.trendMode !== 'confirm' || (anchorReady && state.trendPick === anchorReady);
     if (
+      cfg.randFilter &&
       cfg.randAutoScan &&
-      state.predReady &&
+      anchorReady &&
+      trendReadyForScan &&
       state.randPeriod !== targetPer &&
       !state.uiBusy &&
       !showSettings &&
@@ -2003,15 +2121,15 @@
       triggerRandomCheck(targetPer, false);
     }
 
-    // 5. Auto-Bet when confirmed signal exists and NOT in virtual-win wait mode
-    const randResolved = state.randStatus === 'done' || (state.randStatus === 'error' && state.confirmSource === 'PATTERN');
+    // 5. Auto-Bet on confirmed signal when not in channel wait or R2 virtual-win wait
+    const randResolved = !cfg.randFilter || state.randStatus === 'done';
     if (
       state.running &&
       !state.waitingVirtualWin &&
+      !state.channelWait &&
       state.confirmPick &&
       !state.pendingBet &&
       !state.uiBusy &&
-      state.randPeriod === targetPer &&
       randResolved &&
       elapsed >= BET_MIN_ELAPSED &&
       secLeft > CUTOFF_SEC + 1
@@ -2054,6 +2172,8 @@
     betOnce: () => {
       if (state.waitingVirtualWin) {
         showToast('Waiting for 1 win');
+      } else if (state.channelWait) {
+        showToast('Syncing channel...');
       } else if (state.confirmPick && state.lastTargetPer && (!state.pendingBet || state.pendingBet.period !== state.lastTargetPer)) {
         placeBet(state.lastTargetPer, state.confirmPick, true);
       } else {
