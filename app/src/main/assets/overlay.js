@@ -1,5 +1,5 @@
 /*
- * APEX 3D AI – Dual-Anchor Auto-Sync + Trend Confirmation + 2-Round Plan & Multi-Game Console
+ * APEX 3D AI – Dual-Anchor (A-Retry / B-1R-Wait) + Trend Boost + 2-Round Plan & Multi-Game Console
  * Public API: window.ASOverlay.{togglePanel, start, stop, betOnce, setSource, _remount}
  */
 (function () {
@@ -21,7 +21,7 @@
   const BET_MIN_ELAPSED = 10;       // Earliest auto-bet trigger (10s elapsed)
   const CUTOFF_SEC = 5;             // Never click confirm at <=5s
 
-  const LS_CFG = 'as_3d_cfg_v4';
+  const LS_CFG = 'as_3d_cfg_v5';    // Bumped so new FLEX default activates immediately
   const LS_POS = 'as_3d_pos_v1';
   const LS_UI = 'as_3d_ui_v2';
   const LS_HIST = 'as_3d_hist_v3';
@@ -37,7 +37,7 @@
     mult: 2,                // 2 = 2X, 3 = 3X (Round 2 continues straight from Round 1)
     targetProfit: 500,      // Auto-stop profit target (Rs)
     roundSec: 30,           // 30 or 60
-    trendMode: 'confirm',   // 'confirm' (STRICT: channel + trend match) | 'flex' (channel primary)
+    trendMode: 'flex',      // 'flex' (high-frequency, trend boosts) | 'confirm' (STRICT blocker)
     randFilter: false,      // Optional 5s Random button confirmation filter
     randAutoScan: true,     // Auto-click Random once per period when randFilter is ON
     simBalance: 1000,
@@ -99,7 +99,7 @@
   cfg.mult = Number(cfg.mult) === 3 ? 3 : 2;
   cfg.levels = Math.max(1, Math.min(cfg.mult === 3 ? 16 : 25, Math.floor(Number(cfg.levels) || 4)));
   cfg.playPct = Math.max(1, Math.min(100, Number(cfg.playPct) || 5));
-  if (cfg.trendMode !== 'confirm' && cfg.trendMode !== 'flex') cfg.trendMode = 'confirm';
+  if (cfg.trendMode !== 'confirm' && cfg.trendMode !== 'flex') cfg.trendMode = 'flex';
   cfg.randFilter = !!cfg.randFilter;
   cfg.randAutoScan = cfg.randAutoScan !== false;
 
@@ -126,7 +126,10 @@
     topPick: null,             // CH-A ('B' | 'S')
     botPick: null,             // CH-B ('B' | 'S')
     activeChannel: null,       // 'TOP' | 'BOT' | 'BOTH' | null
-    channelWait: true,         // Start in 1-round sync wait; also triggers on switch/miss
+    channelWait: true,         // True only during initial 1R sync, B 1R wait, or A 2-miss re-sync
+    aMissCount: 0,             // CH-A: allows 1 direct loss retry on A before switching/re-syncing
+    bWaitCheck: false,         // CH-B: after 1 loss on B, waits 1 round and resumes B if B wins
+    waitStreak: 0,             // Hard cap so waiting never drags past 1 round
     channelNote: 'Syncing',
 
     // 10-Period Trend Confirmation
@@ -142,7 +145,7 @@
 
     // Final Verdict
     confirmPick: null,         // 'B' | 'S' | null
-    confirmSource: null,       // 'SYNC' | 'TRIPLE' | 'MATCH' | 'LOCK' | null
+    confirmSource: null,       // 'SYNC+' | 'SYNC' | 'A-RETRY' | 'LOCK' | 'TRIPLE' | 'MATCH' | 'B-WAIT' | 'T-WAIT' | 'R-WAIT' | null
     pendingBet: null,
     lastEval: null,
     lastAnalyzedPeriod: null,
@@ -360,78 +363,205 @@
     };
   }
 
-  // Updates active channel after each settled period; enforces 1-round WAIT on switch/miss
-  function updateChannelAfterResult(topPick, botPick, actualSize) {
+  // Instant startup bootstrap when 11+ rows are already visible in DOM
+  function bootstrapChannel(allFound) {
+    if (!allFound || allFound.length < 11) return false;
+    const prevDual = computeDualAnchor(allFound.slice(1));
+    if (!prevDual.ready) return false;
+    const latestSize = allFound[0].size;
+    const topHit = prevDual.topPick === latestSize;
+    const botHit = prevDual.botPick === latestSize;
+
+    if (topHit && botHit) {
+      state.activeChannel = 'BOTH';
+      state.channelWait = false;
+      state.aMissCount = 0;
+      state.bWaitCheck = false;
+      state.waitStreak = 0;
+      state.channelNote = 'Synced';
+      return true;
+    }
+    if (topHit) {
+      state.activeChannel = 'TOP';
+      state.channelWait = false;
+      state.aMissCount = 0;
+      state.bWaitCheck = false;
+      state.waitStreak = 0;
+      state.channelNote = 'A-Lock';
+      return true;
+    }
+    if (botHit) {
+      state.activeChannel = 'BOT';
+      state.channelWait = false;
+      state.aMissCount = 0;
+      state.bWaitCheck = false;
+      state.waitStreak = 0;
+      state.channelNote = 'B-Lock';
+      return true;
+    }
+    return false;
+  }
+
+  function pickTrendTieBreaker(topPick, botPick, trendPick) {
+    if (trendPick && trendPick === botPick && trendPick !== topPick) return 'BOT';
+    return 'TOP';
+  }
+
+  // Updated Channel State Machine:
+  // - CH-A (TOP): 1 loss -> retry next level straight on CH-A (no wait). 2nd consecutive loss -> switch to B if hit, else max 1R re-sync.
+  // - CH-B (BOT): 1 loss -> WAIT 1 round checking CH-B; if CH-B wins on that wait round -> resume CH-B! Else switch to A if hit, or auto-sync (no multi-round freeze).
+  // - BOTH: splits to whichever hit; if neither hit, retries CH-A directly once.
+  function updateChannelAfterResult(topPick, botPick, actualSize, wasBWait, trendPick) {
     if (!topPick || !botPick || !actualSize) return;
     const topHit = topPick === actualSize;
     const botHit = botPick === actualSize;
 
+    // 1. Finishing the 1-round WAIT on Channel B after a B loss
+    if (wasBWait) {
+      state.bWaitCheck = false;
+      if (botHit) {
+        state.activeChannel = 'BOT';
+        state.channelWait = false;
+        state.aMissCount = 0;
+        state.waitStreak = 0;
+        state.channelNote = 'B-Lock';
+        showToast('B hit on wait — Resuming B');
+        return;
+      }
+      if (topHit) {
+        state.activeChannel = 'TOP';
+        state.channelWait = false;
+        state.aMissCount = 0;
+        state.waitStreak = 0;
+        state.channelNote = 'A-Lock';
+        showToast('B missed — Switched to A');
+        return;
+      }
+      const nextCh = pickTrendTieBreaker(topPick, botPick, trendPick);
+      state.activeChannel = nextCh;
+      state.channelWait = false;
+      state.aMissCount = 0;
+      state.waitStreak = 0;
+      state.channelNote = nextCh === 'BOT' ? 'Auto-B' : 'Auto-A';
+      showToast(`Auto-sync → ${nextCh === 'BOT' ? 'CH-B' : 'CH-A'}`);
+      return;
+    }
+
+    // 2. General sync wait (capped at max 1 round so bot never stalls)
     if (state.channelWait || !state.activeChannel) {
       if (topHit && botHit) {
         state.activeChannel = 'BOTH';
         state.channelWait = false;
+        state.aMissCount = 0;
+        state.waitStreak = 0;
         state.channelNote = 'Synced';
       } else if (topHit) {
         state.activeChannel = 'TOP';
         state.channelWait = false;
+        state.aMissCount = 0;
+        state.waitStreak = 0;
         state.channelNote = 'A-Lock';
       } else if (botHit) {
         state.activeChannel = 'BOT';
         state.channelWait = false;
+        state.aMissCount = 0;
+        state.waitStreak = 0;
         state.channelNote = 'B-Lock';
       } else {
-        state.activeChannel = null;
-        state.channelWait = true;
-        state.channelNote = 'Syncing';
+        const nextCh = pickTrendTieBreaker(topPick, botPick, trendPick);
+        state.activeChannel = nextCh;
+        state.channelWait = false;
+        state.aMissCount = 0;
+        state.waitStreak = 0;
+        state.channelNote = nextCh === 'BOT' ? 'Auto-B' : 'Auto-A';
+        showToast(`Fast-sync → ${nextCh === 'BOT' ? 'CH-B' : 'CH-A'}`);
       }
       return;
     }
 
+    // 3. BOTH active
     if (state.activeChannel === 'BOTH') {
+      state.waitStreak = 0;
       if (topHit && botHit) {
         state.activeChannel = 'BOTH';
-        state.channelWait = false;
+        state.aMissCount = 0;
         state.channelNote = 'Synced';
-      } else {
-        state.activeChannel = null;
-        state.channelWait = true;
-        state.channelNote = 'Re-sync';
-      }
-      return;
-    }
-
-    if (state.activeChannel === 'TOP') {
-      if (topHit) {
+      } else if (topHit) {
         state.activeChannel = 'TOP';
-        state.channelWait = false;
+        state.aMissCount = 0;
         state.channelNote = 'A-Lock';
-      } else {
-        state.activeChannel = null;
-        state.channelWait = true;
-        state.channelNote = botHit ? 'Shift' : 'Re-sync';
-      }
-      return;
-    }
-
-    if (state.activeChannel === 'BOT') {
-      if (botHit) {
+      } else if (botHit) {
         state.activeChannel = 'BOT';
-        state.channelWait = false;
+        state.aMissCount = 0;
         state.channelNote = 'B-Lock';
       } else {
-        state.activeChannel = null;
+        // Retry CH-A once instead of going into long wait
+        state.activeChannel = 'TOP';
+        state.aMissCount = 1;
+        state.channelWait = false;
+        state.channelNote = 'A-Retry';
+        showToast('Miss — Next lvl on CH-A');
+      }
+      return;
+    }
+
+    // 4. Channel A (TOP) active: 1 loss stays on CH-A directly for next level!
+    if (state.activeChannel === 'TOP') {
+      state.waitStreak = 0;
+      if (topHit) {
+        state.aMissCount = 0;
+        state.channelWait = false;
+        state.channelNote = 'A-Lock';
+      } else if (state.aMissCount === 0) {
+        state.aMissCount = 1;
+        state.channelWait = false;
+        state.channelNote = 'A-Retry';
+        showToast('A miss — Next lvl on CH-A');
+      } else {
+        // 2 consecutive misses on CH-A
+        state.aMissCount = 0;
+        if (botHit) {
+          state.activeChannel = 'BOT';
+          state.channelWait = false;
+          state.bWaitCheck = false;
+          state.channelNote = 'B-Lock';
+          showToast('2x A miss — Switched to B');
+        } else {
+          state.activeChannel = null;
+          state.channelWait = true;
+          state.waitStreak = 1;
+          state.channelNote = 'Re-sync';
+          showToast('Re-sync (1R wait)');
+        }
+      }
+      return;
+    }
+
+    // 5. Channel B (BOT) active: 1 loss triggers 1-round WAIT checking B!
+    if (state.activeChannel === 'BOT') {
+      state.aMissCount = 0;
+      if (botHit) {
+        state.bWaitCheck = false;
+        state.channelWait = false;
+        state.waitStreak = 0;
+        state.channelNote = 'B-Lock';
+      } else {
+        state.bWaitCheck = true;
         state.channelWait = true;
-        state.channelNote = topHit ? 'Shift' : 'Re-sync';
+        state.waitStreak = 1;
+        state.channelNote = 'B-WAIT';
+        showToast('B miss — Wait 1R (check B)');
       }
     }
   }
 
   function getActiveAnchorPick() {
-    if (!state.dualReady || state.channelWait || !state.activeChannel) return null;
+    if (!state.dualReady || state.channelWait || state.bWaitCheck || !state.activeChannel) return null;
     if (state.activeChannel === 'TOP') return state.topPick;
     if (state.activeChannel === 'BOT') return state.botPick;
     if (state.activeChannel === 'BOTH') {
-      return state.topPick === state.botPick ? state.topPick : null;
+      if (state.topPick === state.botPick) return state.topPick;
+      return (state.trendPick && state.trendPick === state.botPick) ? state.botPick : state.topPick;
     }
     return null;
   }
@@ -499,7 +629,7 @@
   function updateConfirmDecision() {
     const anchorPick = getActiveAnchorPick();
     let pick = null;
-    let source = null;
+    let source = state.bWaitCheck ? 'B-WAIT' : null;
 
     if (anchorPick) {
       const trendMatch = !!state.trendPick && state.trendPick === anchorPick;
@@ -516,7 +646,11 @@
         }
       } else {
         pick = anchorPick;
-        source = trendMatch ? (state.trendStrong ? 'SYNC+' : 'SYNC') : 'LOCK';
+        if (state.activeChannel === 'TOP' && state.aMissCount === 1) {
+          source = 'A-RETRY';
+        } else {
+          source = trendMatch ? (state.trendStrong ? 'SYNC+' : 'SYNC') : 'LOCK';
+        }
       }
     }
 
@@ -530,6 +664,7 @@
       state.lastEval.randPick = state.randPick;
       state.lastEval.confirmPick = pick;
       state.lastEval.confirmSource = source;
+      state.lastEval.isBWait = !!state.bWaitCheck;
     }
   }
 
@@ -1053,12 +1188,8 @@
       .nx-clock { color: #38bdf8 !important; font-variant-numeric: tabular-nums; }
 
       /* Signal Strip (3 boxes normally, 4 when RAND FILTER is ON) */
-      .nx-inputs {
-        display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; margin-bottom: 6px;
-      }
-      .nx-inputs.four {
-        grid-template-columns: repeat(4, 1fr);
-      }
+      .nx-inputs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; margin-bottom: 6px; }
+      .nx-inputs.four { grid-template-columns: repeat(4, 1fr); }
       .nx-inputs:not(.four) #nx-rnd-box { display: none; }
       .nx-dbox {
         padding: 4px 2px; border-radius: 8px; text-align: center;
@@ -1068,12 +1199,16 @@
         transition: border-color 0.2s, box-shadow 0.2s;
       }
       .nx-dbox.locked {
-        border-color: rgba(251,191,36,0.75);
-        box-shadow: 0 2px 0 #78350f, 0 0 8px rgba(251,191,36,0.28), inset 0 1px 0 rgba(254,243,199,0.25);
+        border-color: rgba(251,191,36,0.78);
+        box-shadow: 0 2px 0 #78350f, 0 0 8px rgba(251,191,36,0.3), inset 0 1px 0 rgba(254,243,199,0.25);
       }
       .nx-dbox.agree {
-        border-color: rgba(16,185,129,0.8);
-        box-shadow: 0 2px 0 #064e3b, 0 0 8px rgba(16,185,129,0.34), inset 0 1px 0 rgba(167,243,208,0.28);
+        border-color: rgba(16,185,129,0.82);
+        box-shadow: 0 2px 0 #064e3b, 0 0 8px rgba(16,185,129,0.35), inset 0 1px 0 rgba(167,243,208,0.28);
+      }
+      .nx-dbox.retry {
+        border-color: rgba(249,115,22,0.85);
+        box-shadow: 0 2px 0 #7c2d12, 0 0 8px rgba(249,115,22,0.35), inset 0 1px 0 rgba(254,215,170,0.25);
       }
       .nx-dbox.rand-btn { cursor: pointer; }
       .nx-dbox small { display: block; font-size: 6.5px; font-weight: 800; letter-spacing: 0.45px; color: #94a3b8; }
@@ -1135,6 +1270,7 @@
         background: rgba(16,185,129,0.18); color: #34d399; border: 1px solid rgba(16,185,129,0.5);
       }
       .nx-sig-tag.triple { background: linear-gradient(90deg, rgba(16,185,129,0.28), rgba(251,191,36,0.25)); color: #6ee7b7; border-color: #34d399; }
+      .nx-sig-tag.retry { background: rgba(249,115,22,0.22); color: #fdba74; border-color: rgba(249,115,22,0.6); }
       .nx-sig-tag.hold { background: rgba(245,158,11,0.2); color: #fbbf24; border-color: rgba(245,158,11,0.55); }
       .nx-sig-tag.sync { background: rgba(148,163,184,0.16); color: #cbd5e1; border-color: rgba(148,163,184,0.35); }
       .nx-sig-word {
@@ -1394,8 +1530,8 @@
               <div>
                 <label>TREND GUARD</label>
                 <select id="nx-in-tmode">
+                  <option value="flex" ${cfg.trendMode === 'flex' ? 'selected' : ''}>FLEX (FAST)</option>
                   <option value="confirm" ${cfg.trendMode === 'confirm' ? 'selected' : ''}>STRICT</option>
-                  <option value="flex" ${cfg.trendMode === 'flex' ? 'selected' : ''}>FLEX</option>
                 </select>
               </div>
               <div>
@@ -1539,6 +1675,7 @@
         return showToast('Already placed');
       }
       if (state.waitingVirtualWin) return showToast('Waiting for 1 win');
+      if (state.bWaitCheck) return showToast('Waiting 1R on CH-B');
       if (state.channelWait) return showToast('Syncing channel...');
       if (state.confirmPick) {
         placeBet(state.lastTargetPer, state.confirmPick, true);
@@ -1632,7 +1769,7 @@
       const maxL = cfg.mult === 3 ? 16 : 25;
       cfg.levels = Math.min(maxL, Math.max(1, Math.floor(Number(document.getElementById('nx-in-lvl').value) || 4)));
       cfg.targetProfit = Math.max(10, Number(document.getElementById('nx-in-target').value) || 500);
-      cfg.trendMode = document.getElementById('nx-in-tmode').value === 'flex' ? 'flex' : 'confirm';
+      cfg.trendMode = document.getElementById('nx-in-tmode').value === 'confirm' ? 'confirm' : 'flex';
       cfg.randFilter = document.getElementById('nx-in-rfilt').value === 'true';
       cfg.randAutoScan = document.getElementById('nx-in-rscan').value === 'true';
       cfg.roundSec = Number(document.getElementById('nx-in-round').value) === 60 ? 60 : 30;
@@ -1642,7 +1779,7 @@
       showSettings = false;
       document.getElementById('nx-cfg').classList.remove('open');
       document.getElementById('nx-cfgbtn').classList.remove('on');
-      showToast(`Saved (${cfg.playPct}% · ${cfg.levels}L)`);
+      showToast(`Saved (${cfg.trendMode.toUpperCase()} · ${cfg.playPct}% · ${cfg.levels}L)`);
       renderUI();
     });
 
@@ -1654,6 +1791,9 @@
       state.pendingBet = null;
       state.activeChannel = null;
       state.channelWait = true;
+      state.aMissCount = 0;
+      state.bWaitCheck = false;
+      state.waitStreak = 0;
       state.channelNote = 'Syncing';
       state.historyLog = [];
       saveHistory();
@@ -1730,21 +1870,23 @@
 
     const hasConfirm = !!state.confirmPick;
     const isWaitWin = state.waitingVirtualWin;
-    const isSyncWait = state.channelWait;
-    const isWaitFilter = !hasConfirm && !isSyncWait && (state.confirmSource === 'T-WAIT' || state.confirmSource === 'R-WAIT');
+    const isBWait = state.bWaitCheck;
+    const isSyncWait = state.channelWait && !isBWait;
+    const isRetryA = hasConfirm && state.confirmSource === 'A-RETRY';
+    const isWaitFilter = !hasConfirm && !state.channelWait && (state.confirmSource === 'T-WAIT' || state.confirmSource === 'R-WAIT');
 
     // LED Header Status
     const ledEl = document.getElementById('nx-led');
     const subStat = document.getElementById('nx-substat');
-    if (state.running && (isWaitWin || isSyncWait || isWaitFilter)) {
+    if (state.running && (isWaitWin || isBWait || isSyncWait || isWaitFilter)) {
       ledEl.className = 'nx-led hold';
-      subStat.textContent = isWaitWin ? 'WAIT 1 WIN' : (isSyncWait ? 'SYNCING' : 'HOLD');
+      subStat.textContent = isWaitWin ? 'WAIT 1 WIN' : (isBWait ? 'B-WAIT 1R' : (isSyncWait ? 'SYNC 1R' : 'HOLD'));
     } else if (state.running) {
       ledEl.className = 'nx-led on';
-      subStat.textContent = state.round === 2 ? 'R2 ACTIVE' : 'LOCKED';
+      subStat.textContent = state.round === 2 ? 'R2 ACTIVE' : (isRetryA ? 'A-RETRY' : 'LOCKED');
     } else {
       ledEl.className = 'nx-led';
-      subStat.textContent = isWaitWin ? 'R2 HOLD' : (isSyncWait ? 'SYNC MODE' : 'STANDBY');
+      subStat.textContent = isWaitWin ? 'R2 HOLD' : (isBWait ? 'B-WAIT 1R' : (isSyncWait ? 'SYNC MODE' : 'STANDBY'));
     }
 
     // Channel A / Channel B / Trend / Optional Random Boxes
@@ -1757,8 +1899,10 @@
       chaVal.textContent = '—';
       chaVal.className = 'off';
     }
-    chaBox.classList.toggle('locked', !isSyncWait && (state.activeChannel === 'TOP' || state.activeChannel === 'BOTH'));
-    chaBox.classList.toggle('agree', hasConfirm && (state.activeChannel === 'TOP' || state.activeChannel === 'BOTH') && state.topPick === state.confirmPick);
+    const chaLocked = !isSyncWait && !isBWait && (state.activeChannel === 'TOP' || state.activeChannel === 'BOTH');
+    chaBox.classList.toggle('retry', isRetryA);
+    chaBox.classList.toggle('locked', chaLocked && !isRetryA);
+    chaBox.classList.toggle('agree', hasConfirm && !isRetryA && (state.activeChannel === 'TOP' || state.activeChannel === 'BOTH') && state.topPick === state.confirmPick);
 
     const chbBox = document.getElementById('nx-chb-box');
     const chbVal = document.getElementById('nx-chb-val');
@@ -1769,7 +1913,7 @@
       chbVal.textContent = '—';
       chbVal.className = 'off';
     }
-    chbBox.classList.toggle('locked', !isSyncWait && (state.activeChannel === 'BOT' || state.activeChannel === 'BOTH'));
+    chbBox.classList.toggle('locked', isBWait || (!isSyncWait && (state.activeChannel === 'BOT' || state.activeChannel === 'BOTH')));
     chbBox.classList.toggle('agree', hasConfirm && (state.activeChannel === 'BOT' || state.activeChannel === 'BOTH') && state.botPick === state.confirmPick);
 
     const trBox = document.getElementById('nx-tr-box');
@@ -1826,12 +1970,17 @@
         orb.className = 'nx-orb ' + (isBig ? '' : 'small'); orb.textContent = isBig ? 'B' : 'S';
         orbSh.className = 'nx-orb-shadow ' + (isBig ? '' : 'small');
         miniOrb.className = 'nx-mini-orb ' + (isBig ? '' : 'small'); miniOrb.textContent = isBig ? 'B' : 'S';
-        tag.className = 'nx-sig-tag' + (isStrong ? ' triple' : '');
-        tag.textContent = isStrong ? `CONFIRMED · R${state.round}` : `READY · R${state.round}`;
+        if (isRetryA) {
+          tag.className = 'nx-sig-tag retry';
+          tag.textContent = `A-RETRY · R${state.round}`;
+        } else {
+          tag.className = 'nx-sig-tag' + (isStrong ? ' triple' : '');
+          tag.textContent = isStrong ? `CONFIRMED · R${state.round}` : `READY · R${state.round}`;
+        }
         word.className = 'nx-sig-word ' + (isBig ? '' : 'small'); word.textContent = isBig ? 'BIG' : 'SMALL';
         sub.textContent = state.pendingBet
           ? `Placed R${state.pendingBet.round} ₹${fmt(state.pendingBet.stake)}`
-          : `Stake R${state.round}: ₹${fmt(currentStake())}`;
+          : (isRetryA ? `Continue CH-A · ₹${fmt(currentStake())}` : `Stake R${state.round}: ₹${fmt(currentStake())}`);
       }
     } else if (isWaitWin) {
       chamber.className = 'nx-chamber hold';
@@ -1841,6 +1990,14 @@
       tag.className = 'nx-sig-tag hold'; tag.textContent = 'R2 · WAIT 1 WIN';
       word.className = 'nx-sig-word idle'; word.textContent = 'HOLD';
       sub.textContent = 'Waiting for 1 confirmed win';
+    } else if (isBWait) {
+      chamber.className = 'nx-chamber hold';
+      orb.className = 'nx-orb wait'; orb.textContent = 'W';
+      orbSh.className = 'nx-orb-shadow';
+      miniOrb.className = 'nx-mini-orb wait'; miniOrb.textContent = 'W';
+      tag.className = 'nx-sig-tag hold'; tag.textContent = 'CH-B · WAIT 1R';
+      word.className = 'nx-sig-word idle'; word.textContent = 'WAIT';
+      sub.textContent = 'Checking CH-B (no bet)';
     } else if (isSyncWait) {
       chamber.className = 'nx-chamber hold';
       orb.className = 'nx-orb wait'; orb.textContent = 'W';
@@ -1848,7 +2005,7 @@
       miniOrb.className = 'nx-mini-orb wait'; miniOrb.textContent = 'W';
       tag.className = 'nx-sig-tag hold'; tag.textContent = state.channelNote.toUpperCase();
       word.className = 'nx-sig-word idle'; word.textContent = 'WAIT';
-      sub.textContent = state.dualReady ? 'Syncing next round...' : 'Loading live history...';
+      sub.textContent = state.dualReady ? '1-round fast sync...' : 'Loading live history...';
     } else if (isWaitFilter) {
       chamber.className = 'nx-chamber hold';
       orb.className = 'nx-orb wait'; orb.textContent = 'W';
@@ -1892,7 +2049,7 @@
     // Stats
     document.getElementById('nx-pool').textContent = '₹' + fmt(state.sessionPool);
     document.getElementById('nx-bal').textContent = '₹' + fmt(state.balance);
-    document.getElementById('nx-bet').textContent = (isWaitWin || isSyncWait || isWaitFilter || !hasConfirm)
+    document.getElementById('nx-bet').textContent = (isWaitWin || isBWait || isSyncWait || isWaitFilter || !hasConfirm)
       ? 'WAIT'
       : '₹' + fmt(state.pendingBet ? state.pendingBet.stake : currentStake());
 
@@ -1919,8 +2076,10 @@
         const abt = `${r.topPick || '–'}/${r.botPick || '–'}/${r.trendPick || '–'}`;
         const cfm = r.confirmPick
           ? `<span class="${r.confirmPick === 'B' ? 'nx-b' : 'nx-s'}">${r.confirmPick}</span>`
-          : `<span class="nx-skip">W</span>`;
-        const stCls = r.status === 'WIN' ? 'nx-w' : (r.status === 'LOSS' ? 'nx-l' : 'nx-skip');
+          : (r.isBWait ? `<span class="nx-skip">B·W</span>` : `<span class="nx-skip">W</span>`);
+        const stCls = (r.status === 'WIN' || r.status === 'B-OK')
+          ? 'nx-w'
+          : (r.status === 'LOSS' ? 'nx-l' : 'nx-skip');
         const rPrefix = r.isBet && r.round === 2 ? `<span class="nx-rtag">R2</span>` : '';
         const betStr = r.isBet ? `${rPrefix}₹${fmt(r.stake)}` : (r.isHold ? 'HOLD' : '—');
         return `
@@ -1970,8 +2129,7 @@
         const b = state.pendingBet;
         const won = b.pick === matched.size;
 
-        // Update active channel lock/wait status from actual settled result
-        updateChannelAfterResult(b.topPick, b.botPick, matched.size);
+        updateChannelAfterResult(b.topPick, b.botPick, matched.size, false, b.trendPick);
 
         if (won) {
           const profit = +(b.stake * PAYOUT).toFixed(2);
@@ -2014,6 +2172,7 @@
           round: b.round,
           isBet: true,
           isHold: false,
+          isBWait: false,
           status: won ? 'WIN' : 'LOSS',
         });
         settled = true;
@@ -2022,15 +2181,17 @@
       state.lastEval = null;
     }
 
-    // 2. Settle Passive Evaluation / Sync Wait / R2 Virtual Win Wait
+    // 2. Settle Passive Evaluation / CH-B 1R Wait / Re-Sync / R2 Virtual Win Wait
     if (!settled && state.lastEval && gtePeriod(newest.period, state.lastEval.period)) {
       const matched = allFound.find(x => x.period === state.lastEval.period);
       if (matched) {
         const ev = state.lastEval;
-        updateChannelAfterResult(ev.topPick, ev.botPick, matched.size);
+        updateChannelAfterResult(ev.topPick, ev.botPick, matched.size, !!ev.isBWait, ev.trendPick);
 
         let status = 'SKIP';
-        if (ev.confirmPick) {
+        if (ev.isBWait) {
+          status = (ev.botPick && ev.botPick === matched.size) ? 'B-OK' : 'B-NO';
+        } else if (ev.confirmPick) {
           const won = ev.confirmPick === matched.size;
           status = won ? 'WIN' : 'LOSS';
           if (won) state.wins++;
@@ -2059,7 +2220,8 @@
           stake: 0,
           round: state.round,
           isBet: false,
-          isHold: !!(ev.isVirtualWait && ev.confirmPick),
+          isHold: !!(ev.isBWait || (ev.isVirtualWait && ev.confirmPick)),
+          isBWait: !!ev.isBWait,
           status,
         });
       }
@@ -2069,7 +2231,14 @@
     // 3. New Period Setup
     const isNew = !state.lastAnalyzedPeriod || gtPeriod(newest.period, state.lastAnalyzedPeriod);
     if (isNew) {
+      const isInitialLoad = !state.lastAnalyzedPeriod;
       state.lastAnalyzedPeriod = newest.period;
+
+      // Instant bootstrap if 11+ rows are visible on first load (saves waiting 1 round)
+      if (isInitialLoad && state.channelWait && !state.activeChannel) {
+        bootstrapChannel(allFound);
+      }
+
       const dual = computeDualAnchor(allFound);
       const trend = detectTrendSignal(allFound);
 
@@ -2094,6 +2263,7 @@
         confirmPick: null,
         confirmSource: null,
         isVirtualWait: state.running && state.waitingVirtualWin,
+        isBWait: !!state.bWaitCheck,
       };
 
       updateConfirmDecision();
@@ -2103,7 +2273,7 @@
       }
     }
 
-    // 4. Optional Random 5s Bubble Scan (only when randFilter is ON and anchor+trend passed)
+    // 4. Optional Random 5s Bubble Scan (only when randFilter is ON)
     const anchorReady = getActiveAnchorPick();
     const trendReadyForScan = cfg.trendMode !== 'confirm' || (anchorReady && state.trendPick === anchorReady);
     if (
@@ -2121,12 +2291,13 @@
       triggerRandomCheck(targetPer, false);
     }
 
-    // 5. Auto-Bet on confirmed signal when not in channel wait or R2 virtual-win wait
+    // 5. Auto-Bet on confirmed signal when not in wait/re-sync/R2 virtual-win wait
     const randResolved = !cfg.randFilter || state.randStatus === 'done';
     if (
       state.running &&
       !state.waitingVirtualWin &&
       !state.channelWait &&
+      !state.bWaitCheck &&
       state.confirmPick &&
       !state.pendingBet &&
       !state.uiBusy &&
@@ -2172,6 +2343,8 @@
     betOnce: () => {
       if (state.waitingVirtualWin) {
         showToast('Waiting for 1 win');
+      } else if (state.bWaitCheck) {
+        showToast('Waiting 1R on CH-B');
       } else if (state.channelWait) {
         showToast('Syncing channel...');
       } else if (state.confirmPick && state.lastTargetPer && (!state.pendingBet || state.pendingBet.period !== state.lastTargetPer)) {
